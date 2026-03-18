@@ -1,0 +1,3735 @@
+---
+title: "Untitled"
+output: html_document
+date: "2025-05-24"
+editor_options: 
+  chunk_output_type: console
+---
+
+#Packages
+```{r}
+pacman::p_load("openxlsx", "dplyr", "nlme", "lme4", "emmeans", "ggplot2", "ggsignif", "lattice", "afex", "DescTools", "lubridate", "tidyr", "pracma", "scales")
+```
+
+#CS activity
+```{r}
+# Load data
+data <- read.xlsx("CS activity_FINAL.xlsx")
+
+#Rename CS column
+names(data)[names(data) == "CS.activitymol/h/kg.protein"] <- "CS"
+
+#Setting factors
+data$CS        <- as.numeric(data$CS)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(data$Participant)
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_CS = mean(CS, na.rm = TRUE),
+    sd_CS   = sd(CS, na.rm = TRUE),
+    se_CS   = sd(CS, na.rm = TRUE) / sqrt(sum(!is.na(CS))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+#summary_data$Group <- factor(summary_data$Group, levels = c("NS", "IS"), labels = c("Normal", "Inadequate"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(CS ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+cs_wide <- data %>%
+  select(Participant, Group, Timepoint, CS) %>%
+  mutate(Timepoint = as.character(Timepoint)) %>%
+  pivot_wider(names_from = Timepoint, values_from = CS)
+
+cs_md_sd_within <- cs_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(cs_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(CS), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 0.6 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_CS, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_CS, ymax = mean_CS + sd_CS),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = CS, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = CS, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 8, by = 2)) +
+  labs(
+    title = "Citrate synthase (CS) activity",
+    x     = NULL,
+    y     = expression(atop("Citrate synthase activity", (mol*"•"*h^-1*"•"*"kg protein"^-1)))
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CSactivity.docx", width=5,height=4)
+```
+
+#Mitochondrial respiration
+```{r}
+# Load data
+  data <- read.xlsx("Respiration_FINAL.xlsx")
+  
+  #Setting factors
+  data$Oxygen_Flux <- as.numeric(data$Oxygen_Flux)
+  data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+  data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+  data$Participant <- as.factor(as.character(data$Participant))
+  
+  #Summary stats for plotting
+  summary_data <- data %>%
+    group_by(Group, Timepoint) %>%
+    summarise(
+      mean_Oxygen_Flux = mean(Oxygen_Flux, na.rm = TRUE),
+      sd_Oxygen_Flux   = sd(Oxygen_Flux, na.rm = TRUE),
+      se_Oxygen_Flux   = sd(Oxygen_Flux, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux))),
+      .groups = "drop"
+    )
+  
+  summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+  
+  #Linear mixed model (lme4::lmer)
+  model <- lmer(Oxygen_Flux ~ Timepoint * Group + (1 | Participant), data)
+  
+  summary(model)
+  
+  #Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+  plot(model)
+  qqnorm(residuals(model))
+  
+  resid_df <- data %>%
+    mutate(resid = residuals(model)) 
+  
+  #If flat line or directional change, then we need lme
+  ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+    geom_line(alpha = 0.5) +
+    geom_point() +
+    facet_wrap(~ Group)
+  
+  #Within-group planned contrasts: AI/7D/RS vs BL
+  emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+  
+  #Order levels: c("BL","AI","7D","RS")
+  contr_list <- list(
+    "AI - BL" = c(-1,  1,  0,  0),
+    "7D - BL" = c(-1,  0,  1,  0),
+    "RS - BL" = c(-1,  0,  0,  1)
+  )
+  
+  #Holm adjustment (within groups)
+  res_within_group <- summary(
+    contrast(emm_time_by_group, method = contr_list),
+    adjust = "holm",
+    infer  = c(TRUE, TRUE),
+    by     = "Group"
+  )
+  
+  print(res_within_group)
+  
+  cis_within_group <- confint(
+    contrast(emm_time_by_group, method = contr_list),
+    adjust = "none"
+  )
+  
+  print(cis_within_group)
+  
+  #Between-group planned contrasts: IS vs NS
+  emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+  
+  between_group_time <- summary(
+    contrast(emm_group_by_time, method = "revpairwise"),
+    adjust = "holm", #won't automatically adjust
+    infer  = c(TRUE, TRUE)
+  )
+  
+  between_group_time
+  
+  #Holm adjustment (between groups)
+  between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+  
+  cis_between_group <- confint(
+    contrast(emm_group_by_time, method = "revpairwise"),
+    adjust = "none"
+  )
+  
+  print(cis_between_group)
+  
+  resp_wide <- data %>%
+    dplyr::select(Participant, Group, Timepoint, Oxygen_Flux) %>%
+    dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+    tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux)
+  
+  resp_md_sd_within <- resp_wide %>%
+    dplyr::group_by(Group) %>%
+    dplyr::summarise(
+      n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+      md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+      sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+  
+      n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+      md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+      sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+  
+      n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+      md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+      sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+      `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+      `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+    )
+  
+  print(resp_md_sd_within)
+  
+  #create p-value annotations
+  pvals_df <- as.data.frame(res_within_group) %>%
+    mutate(
+      Timepoint = sub(" - BL", "", contrast),
+      start = "BL",
+      end = Timepoint,
+      label = ifelse(
+        p.value < 0.001,
+        "p < 0.001",
+        paste0("p = ", signif(p.value, 2))
+      )
+    ) %>%
+    dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+    dplyr::select(Group, start, end, label)
+  
+  y_positions <- data %>%
+    group_by(Group) %>%
+    summarise(y_base = max(Oxygen_Flux), .groups = "drop")
+  
+  pvals_df <- pvals_df %>%
+    left_join(y_positions, by = "Group") %>%
+    group_by(Group) %>%
+    mutate(
+      y_pos = y_base + 15 * row_number()
+    ) %>%
+    ungroup() %>%
+    dplyr::select(-y_base)
+  
+  data_plot <- data %>%
+    dplyr::mutate(DotFill = dplyr::case_when(
+      Timepoint == "BL" ~ "BL",
+      Timepoint == "RS" ~ "RS",
+     Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+     Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+     Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+     Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+     
+      TRUE ~ as.character(Timepoint)
+    ))
+  
+  ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux, fill = Timepoint)) +
+    geom_bar(
+      stat = "identity",
+      width = 0.7,
+      color = "black",
+      fill = "white",
+      alpha = 0.55,
+      show.legend = FALSE
+    ) +
+    geom_errorbar(
+      aes(ymin = mean_Oxygen_Flux, ymax = mean_Oxygen_Flux + sd_Oxygen_Flux),
+      width = 0.5,
+      color = "black",
+      linewidth = 0.5
+    ) +
+    geom_line(
+      data = data,
+      mapping = aes(x = Timepoint, y = Oxygen_Flux, group = Participant),
+      inherit.aes = FALSE,
+      color       = "black",
+      alpha       = 0.35,
+      linewidth = 0.5
+    ) +
+    geom_point(
+      data = data_plot,
+      mapping = aes(x = Timepoint, y = Oxygen_Flux, fill = DotFill),
+      size        = 2.8,
+      shape       = 21,
+      color       = "black",
+      stroke      = 0.6,
+      alpha       = 0.7,
+      inherit.aes = FALSE
+    ) +
+    scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+    facet_wrap(~ Group, strip.position = "bottom",
+                 labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+    scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                       breaks = seq(0, 125, by = 25)) +
+    labs(
+      title = bquote(paste("CI+II"[P]*"")),
+      x     = NULL,
+          y     = expression(atop("Mass-specific mitochondrial respiration", (pmol ~ O[2]*"•"*s^-1*"•mg of wet weight"^-1)))
+    ) +
+    theme_classic(base_size = 15) +
+    theme(
+      plot.title       = element_text(size = 18, hjust = 0.5),
+      axis.title.y     = element_text(size = 14),
+      axis.text.x      = element_text(size = 14),
+      axis.text.y      = element_text(size = 14),
+      strip.placement  = "outside",
+      strip.background = element_blank(),
+      strip.text       = element_text(size = 15),
+      panel.grid       = element_blank(),
+      legend.position  = "none",
+      plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+    ) +
+    geom_signif(data = pvals_df,
+                aes(y_position = y_pos, xmin = start, xmax = end,
+                annotations = label),
+                tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+                manual = TRUE, inherit.aes = FALSE)
+  
+  export::graph2doc(file="Hanzhe_CI+IIPeak.docx", width=5,height=4)
+```
+
+FCCP
+```{r}
+data <- read.xlsx("Respiration_FINAL.xlsx")
+
+#Setting factors
+data$Oxygen_Flux_E <- as.numeric(data$Oxygen_Flux_E)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_E = mean(Oxygen_Flux_E, na.rm = TRUE),
+    sd_Oxygen_Flux_E   = sd(Oxygen_Flux_E, na.rm = TRUE),
+    se_Oxygen_Flux_E   = sd(Oxygen_Flux_E, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_E))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_E ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_E) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_E)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_E), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_E, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Oxygen_Flux_E, ymax = mean_Oxygen_Flux_E + sd_Oxygen_Flux_E),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Oxygen_Flux_E, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = Oxygen_Flux_E, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 125, by = 25)) +
+  labs(
+    title = bquote(paste("CI+II"[E]*"")),
+    x     = NULL,
+        y     = expression(atop("Mass-specific mitochondrial respiration", (pmol ~ O[2]*"•"*s^-1*"•mg of wet weight"^-1)))
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI+II EL.docx", width=5,height=4)
+```
+CI"[P]
+
+```{r}
+data <- read.xlsx("Respiration_FINAL.xlsx")
+
+#Setting factors
+data$Oxygen_Flux_1 <- as.numeric(data$Oxygen_Flux_1)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_1 = mean(Oxygen_Flux_1, na.rm = TRUE),
+    sd_Oxygen_Flux_1   = sd(Oxygen_Flux_1, na.rm = TRUE),
+    se_Oxygen_Flux_1   = sd(Oxygen_Flux_1, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_1))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_1 ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group contrasts
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+between_group_time$p.value <- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_1) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_1)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>%
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_1), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+    Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+    Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+    Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_1, fill = Timepoint)) +
+  geom_bar(stat = "identity", width = 0.7, color = "black", fill = "white", alpha = 0.55, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = mean_Oxygen_Flux_1, ymax = mean_Oxygen_Flux_1 + sd_Oxygen_Flux_1),
+                width = 0.5, color = "black", linewidth = 0.5) +
+  geom_line(data = data,
+            mapping = aes(x = Timepoint, y = Oxygen_Flux_1, group = Participant),
+            inherit.aes = FALSE, color = "black", alpha = 0.35, linewidth = 0.5) +
+  geom_point(data = data_plot,
+             mapping = aes(x = Timepoint, y = Oxygen_Flux_1, fill = DotFill),
+             size = 2.8, shape = 21, color = "black", stroke = 0.6,
+             alpha = 0.7, inherit.aes = FALSE) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+             labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values = c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D",
+                               "7D_NS" = "#5D9542", "7D_IS" = "#F2B342", "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 75, by = 25)) +
+  labs(title = bquote(paste("CI"[P]*"")),
+       x = NULL,
+       y = expression(atop("Mass-specific mitochondrial respiration",
+                           (pmol ~ O[2]*"•"*s^-1*"•mg of wet weight"^-1)))) +
+  theme_classic(base_size = 15) +
+  theme(plot.title = element_text(size = 18, hjust = 0.5),
+        axis.title.y = element_text(size = 14),
+        axis.text.x = element_text(size = 14),
+        axis.text.y = element_text(size = 14),
+        strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 15),
+        panel.grid = element_blank(),
+        legend.position = "none",
+        plot.margin = margin(t = 5, r = 20, b = 5, l = 5)) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end, annotations = label),
+              tip_length = 0.035, family = "sans", size = 0.7, textsize = 5,
+              vjust = -0.25, manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI Peak.docx", width=5,height=4)
+```
+
+Leaking
+```{r}
+data <- read.xlsx("Respiration_FINAL.xlsx")
+
+#Setting factors
+data$Oxygen_Flux_L <- as.numeric(data$Oxygen_Flux_L)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_L = mean(Oxygen_Flux_L, na.rm = TRUE),
+    sd_Oxygen_Flux_L   = sd(Oxygen_Flux_L, na.rm = TRUE),
+    se_Oxygen_Flux_L   = sd(Oxygen_Flux_L, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_L))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_L ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group contrasts
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+between_group_time$p.value <- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_L) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_L)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>%
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_L), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+    Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+    Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+    Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_L, fill = Timepoint)) +
+  geom_bar(stat = "identity", width = 0.7, color = "black", fill = "white", alpha = 0.55, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = mean_Oxygen_Flux_L, ymax = mean_Oxygen_Flux_L + sd_Oxygen_Flux_L),
+                width = 0.5, color = "black", linewidth = 0.5) +
+  geom_line(data = data,
+            mapping = aes(x = Timepoint, y = Oxygen_Flux_L, group = Participant),
+            inherit.aes = FALSE, color = "black", alpha = 0.35, linewidth = 0.5) +
+  geom_point(data = data_plot,
+             mapping = aes(x = Timepoint, y = Oxygen_Flux_L, fill = DotFill),
+             size = 2.8, shape = 21, color = "black", stroke = 0.6,
+             alpha = 0.7, inherit.aes = FALSE) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+             labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values = c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D",
+                               "7D_NS" = "#5D9542", "7D_IS" = "#F2B342", "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 25, by = 5)) +
+  labs(title = bquote(paste("CI"[L]*"")),
+       x = NULL,
+       y = expression(atop("Mass-specific mitochondrial respiration",
+                           (pmol ~ O[2]*"•"*s^-1*"•mg of wet weight"^-1)))) +
+  theme_classic(base_size = 15) +
+  theme(plot.title = element_text(size = 18, hjust = 0.5),
+        axis.title.y = element_text(size = 14),
+        axis.text.x = element_text(size = 14),
+        axis.text.y = element_text(size = 14),
+        strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 15),
+        panel.grid = element_blank(),
+        legend.position = "none",
+        plot.margin = margin(t = 5, r = 20, b = 5, l = 5)) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end, annotations = label),
+              tip_length = 0.035, family = "sans", size = 0.7, textsize = 5,
+              vjust = -0.25, manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI LEAK.docx", width=5,height=4)
+```
+
+mito = CI+II"[P]*
+```{r}
+data <- read.xlsx("mito.xlsx")
+
+ #Setting factors
+  data$Oxygen_Flux <- as.numeric(data$Oxygen_Flux)
+  data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+  data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+  data$Participant <- as.factor(as.character(data$Participant))
+  
+  #Summary stats for plotting
+  summary_data <- data %>%
+    group_by(Group, Timepoint) %>%
+    summarise(
+      mean_Oxygen_Flux = mean(Oxygen_Flux, na.rm = TRUE),
+      sd_Oxygen_Flux   = sd(Oxygen_Flux, na.rm = TRUE),
+      se_Oxygen_Flux   = sd(Oxygen_Flux, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux))),
+      .groups = "drop"
+    )
+  
+  summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+  
+  #Linear mixed model (lme4::lmer)
+  model <- lmer(Oxygen_Flux ~ Timepoint * Group + (1 | Participant), data)
+  
+  summary(model)
+  
+  #Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+  plot(model)
+  qqnorm(residuals(model))
+  
+  resid_df <- data %>%
+    mutate(resid = residuals(model)) 
+  
+  #If flat line or directional change, then we need lme
+  ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+    geom_line(alpha = 0.5) +
+    geom_point() +
+    facet_wrap(~ Group)
+  
+  #Within-group planned contrasts: AI/7D/RS vs BL
+  emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+  
+  #Order levels: c("BL","AI","7D","RS")
+  contr_list <- list(
+    "AI - BL" = c(-1,  1,  0,  0),
+    "7D - BL" = c(-1,  0,  1,  0),
+    "RS - BL" = c(-1,  0,  0,  1)
+  )
+  
+  #Holm adjustment (within groups)
+  res_within_group <- summary(
+    contrast(emm_time_by_group, method = contr_list),
+    adjust = "holm",
+    infer  = c(TRUE, TRUE),
+    by     = "Group"
+  )
+  
+  print(res_within_group)
+  
+  cis_within_group <- confint(
+    contrast(emm_time_by_group, method = contr_list),
+    adjust = "none"
+  )
+  
+  print(cis_within_group)
+  
+  #Between-group planned contrasts: IS vs NS
+  emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+  
+  between_group_time <- summary(
+    contrast(emm_group_by_time, method = "revpairwise"),
+    adjust = "holm", #won't automatically adjust
+    infer  = c(TRUE, TRUE)
+  )
+  
+  between_group_time
+  
+  #Holm adjustment (between groups)
+  between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+  
+  cis_between_group <- confint(
+    contrast(emm_group_by_time, method = "revpairwise"),
+    adjust = "none"
+  )
+  
+  print(cis_between_group)
+  
+  resp_wide <- data %>%
+    dplyr::select(Participant, Group, Timepoint, Oxygen_Flux) %>%
+    dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+    tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux)
+  
+  resp_md_sd_within <- resp_wide %>%
+    dplyr::group_by(Group) %>%
+    dplyr::summarise(
+      n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+      md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+      sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+  
+      n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+      md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+      sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+  
+      n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+      md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+      sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+      .groups = "drop"
+    ) %>%
+    dplyr::mutate(
+      `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+      `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+      `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+    )
+  
+  print(resp_md_sd_within)
+  
+  #create p-value annotations
+  pvals_df <- as.data.frame(res_within_group) %>%
+    mutate(
+      Timepoint = sub(" - BL", "", contrast),
+      start = "BL",
+      end = Timepoint,
+      label = ifelse(
+        p.value < 0.001,
+        "p < 0.001",
+        paste0("p = ", signif(p.value, 2))
+      )
+    ) %>%
+    dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+    dplyr::select(Group, start, end, label)
+  
+  y_positions <- data %>%
+    group_by(Group) %>%
+    summarise(y_base = max(Oxygen_Flux), .groups = "drop")
+  
+  pvals_df <- pvals_df %>%
+    left_join(y_positions, by = "Group") %>%
+    group_by(Group) %>%
+    mutate(
+      y_pos = y_base + 15 * row_number()
+    ) %>%
+    ungroup() %>%
+    dplyr::select(-y_base)
+  
+  data_plot <- data %>%
+    dplyr::mutate(DotFill = dplyr::case_when(
+      Timepoint == "BL" ~ "BL",
+      Timepoint == "RS" ~ "RS",
+     Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+     Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+     Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+     Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+     
+      TRUE ~ as.character(Timepoint)
+    ))
+  
+  ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux, fill = Timepoint)) +
+    geom_bar(
+      stat = "identity",
+      width = 0.7,
+      color = "black",
+      fill = "white",
+      alpha = 0.55,
+      show.legend = FALSE
+    ) +
+    geom_errorbar(
+      aes(ymin = mean_Oxygen_Flux, ymax = mean_Oxygen_Flux + sd_Oxygen_Flux),
+      width = 0.5,
+      color = "black",
+      linewidth = 0.5
+    ) +
+    geom_line(
+      data = data,
+      mapping = aes(x = Timepoint, y = Oxygen_Flux, group = Participant),
+      inherit.aes = FALSE,
+      color       = "black",
+      alpha       = 0.35,
+      linewidth = 0.5
+    ) +
+    geom_point(
+      data = data_plot,
+      mapping = aes(x = Timepoint, y = Oxygen_Flux, fill = DotFill),
+      size        = 2.8,
+      shape       = 21,
+      color       = "black",
+      stroke      = 0.6,
+      alpha       = 0.7,
+      inherit.aes = FALSE
+    ) +
+    scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+    facet_wrap(~ Group, strip.position = "bottom",
+                 labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+    scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                       breaks = seq(0, 25, by = 10)) +
+    labs(
+      title = bquote(paste("CI+II"[P]*"")),
+      x     = NULL,
+          y     = expression(atop("Mitochondria-specific mitochondrial respiration",(pmol~O[2]~"•"~s^-1~"•"~(mg~wet~weight)^-1~"•"~(CS~activity)^-1))) 
+    ) +
+    theme_classic(base_size = 15) +
+    theme(
+      plot.title       = element_text(size = 18, hjust = 0.5),
+      axis.title.y     = element_text(size = 14),
+      axis.text.x      = element_text(size = 14),
+      axis.text.y      = element_text(size = 14),
+      strip.placement  = "outside",
+      strip.background = element_blank(),
+      strip.text       = element_text(size = 15),
+      panel.grid       = element_blank(),
+      legend.position  = "none",
+      plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+    ) +
+    geom_signif(data = pvals_df,
+                aes(y_position = y_pos, xmin = start, xmax = end,
+                annotations = label),
+                tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+                manual = TRUE, inherit.aes = FALSE)
+  
+  export::graph2doc(file="Hanzhe_ mito CI+IIPeak.docx", width=6,height=5)
+```
+mito = CI"[P]*
+
+```{r}
+data <- read.xlsx("mito.xlsx")
+#Setting factors
+data$Oxygen_Flux_1 <- as.numeric(data$Oxygen_Flux_1)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_1 = mean(Oxygen_Flux_1, na.rm = TRUE),
+    sd_Oxygen_Flux_1   = sd(Oxygen_Flux_1, na.rm = TRUE),
+    se_Oxygen_Flux_1   = sd(Oxygen_Flux_1, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_1))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_1 ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group contrasts
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+between_group_time$p.value <- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_1) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_1)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>%
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_1), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+    Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+    Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+    Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_1, fill = Timepoint)) +
+  geom_bar(stat = "identity", width = 0.7, color = "black", fill = "white", alpha = 0.55, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = mean_Oxygen_Flux_1, ymax = mean_Oxygen_Flux_1 + sd_Oxygen_Flux_1),
+                width = 0.5, color = "black", linewidth = 0.5) +
+  geom_line(data = data,
+            mapping = aes(x = Timepoint, y = Oxygen_Flux_1, group = Participant),
+            inherit.aes = FALSE, color = "black", alpha = 0.35, linewidth = 0.5) +
+  geom_point(data = data_plot,
+             mapping = aes(x = Timepoint, y = Oxygen_Flux_1, fill = DotFill),
+             size = 2.8, shape = 21, color = "black", stroke = 0.6,
+             alpha = 0.7, inherit.aes = FALSE) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+             labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values = c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D",
+                               "7D_NS" = "#5D9542", "7D_IS" = "#F2B342", "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 25, by = 10)) +
+  labs(title = bquote(paste("CI"[P]*"")),
+       x = NULL,
+       y = expression(atop("Mitochondria-specific mitochondrial respiration",
+                           (pmol~O[2]~"•"~s^-1~"•"~(mg~wet~weight)^-1~"•"~(CS~activity)^-1)))) +
+  theme_classic(base_size = 15) +
+  theme(plot.title = element_text(size = 18, hjust = 0.5),
+        axis.title.y = element_text(size = 14),
+        axis.text.x = element_text(size = 14),
+        axis.text.y = element_text(size = 14),
+        strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 15),
+        panel.grid = element_blank(),
+        legend.position = "none",
+        plot.margin = margin(t = 5, r = 20, b = 5, l = 5)) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end, annotations = label),
+              tip_length = 0.035, family = "sans", size = 0.7, textsize = 5,
+              vjust = -0.25, manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI mito Peak.docx", width=6,height=5)
+```
+
+mito = CI+II"[e]*
+```{r}
+data <- read.xlsx("mito.xlsx")
+#Setting factors
+data$Oxygen_Flux_E <- as.numeric(data$Oxygen_Flux_E)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_E = mean(Oxygen_Flux_E, na.rm = TRUE),
+    sd_Oxygen_Flux_E   = sd(Oxygen_Flux_E, na.rm = TRUE),
+    se_Oxygen_Flux_E   = sd(Oxygen_Flux_E, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_E))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_E ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_E) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_E)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_E), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_E, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Oxygen_Flux_E, ymax = mean_Oxygen_Flux_E + sd_Oxygen_Flux_E),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Oxygen_Flux_E, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = Oxygen_Flux_E, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 125, by = 25)) +
+  labs(
+    title = bquote(paste("CI+II"[E]*"")),
+    x     = NULL,
+        y     = expression(atop("Mitochondria-specific mitochondrial respiration", (pmol~O[2]~"•"~s^-1~"•"~(mg~wet~weight)^-1~"•"~(CS~activity)^-1)))
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI+II mito EL.docx", width=6,height=5)
+```
+
+mito = CI"L*
+```{r}
+data <- read.xlsx("mito.xlsx")
+#Setting factors
+data$Oxygen_Flux_L <- as.numeric(data$Oxygen_Flux_L)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Oxygen_Flux_L = mean(Oxygen_Flux_L, na.rm = TRUE),
+    sd_Oxygen_Flux_L   = sd(Oxygen_Flux_L, na.rm = TRUE),
+    se_Oxygen_Flux_L   = sd(Oxygen_Flux_L, na.rm = TRUE) / sqrt(sum(!is.na(Oxygen_Flux_L))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Oxygen_Flux_L ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group contrasts
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+between_group_time$p.value <- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+resp_wide <- data %>%
+  dplyr::select(Participant, Group, Timepoint, Oxygen_Flux_L) %>%
+  dplyr::mutate(Timepoint = as.character(Timepoint)) %>%
+  tidyr::pivot_wider(names_from = Timepoint, values_from = Oxygen_Flux_L)
+
+resp_md_sd_within <- resp_wide %>%
+  dplyr::group_by(Group) %>%
+  dplyr::summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean((AI - BL)[!is.na(AI) & !is.na(BL)]),
+    sd_AI_BL = sd((AI - BL)[!is.na(AI) & !is.na(BL)]),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+    sd_7D_BL = sd((`7D` - BL)[!is.na(`7D`) & !is.na(BL)]),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    sd_RS_BL = sd((RS - BL)[!is.na(RS) & !is.na(BL)]),
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(resp_md_sd_within)
+
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>%
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Oxygen_Flux_L), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 15 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+    Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+    Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+    Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Oxygen_Flux_L, fill = Timepoint)) +
+  geom_bar(stat = "identity", width = 0.7, color = "black", fill = "white", alpha = 0.55, show.legend = FALSE) +
+  geom_errorbar(aes(ymin = mean_Oxygen_Flux_L, ymax = mean_Oxygen_Flux_L + sd_Oxygen_Flux_L),
+                width = 0.5, color = "black", linewidth = 0.5) +
+  geom_line(data = data,
+            mapping = aes(x = Timepoint, y = Oxygen_Flux_L, group = Participant),
+            inherit.aes = FALSE, color = "black", alpha = 0.35, linewidth = 0.5) +
+  geom_point(data = data_plot,
+             mapping = aes(x = Timepoint, y = Oxygen_Flux_L, fill = DotFill),
+             size = 2.8, shape = 21, color = "black", stroke = 0.6,
+             alpha = 0.7, inherit.aes = FALSE) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+             labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values = c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D",
+                               "7D_NS" = "#5D9542", "7D_IS" = "#F2B342", "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 25, by = 5)) +
+  labs(title = bquote(paste("CI"[L]*"")),
+       x = NULL,
+       y = expression(atop("Mitochondria-specific mitochondrial respiration",
+                           (pmol~O[2]~"•"~s^-1~"•"~(mg~wet~weight)^-1~"•"~(CS~activity)^-1)))) +
+  theme_classic(base_size = 15) +
+  theme(plot.title = element_text(size = 18, hjust = 0.5),
+        axis.title.y = element_text(size = 14),
+        axis.text.x = element_text(size = 14),
+        axis.text.y = element_text(size = 14),
+        strip.placement = "outside",
+        strip.background = element_blank(),
+        strip.text = element_text(size = 15),
+        panel.grid = element_blank(),
+        legend.position = "none",
+        plot.margin = margin(t = 5, r = 20, b = 5, l = 5)) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end, annotations = label),
+              tip_length = 0.035, family = "sans", size = 0.7, textsize = 5,
+              vjust = -0.25, manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_CI mito LEAK.docx", width=6,height=5)
+```
+
+#OGTT - Total AUC
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  group_by(Group, Participant, Timepoint) %>%
+  summarise(
+    Glucose_AUC = AUC(x = Time, y = Glucose, method = "trapezoid"),
+    .groups = "drop")
+
+data$Glucose_AUC <- as.numeric(data$Glucose_AUC)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Glucose_AUC = mean(Glucose_AUC, na.rm = TRUE),
+    sd_Glucose_AUC   = sd(Glucose_AUC, na.rm = TRUE),
+    se_Glucose_AUC   = sd(Glucose_AUC, na.rm = TRUE) / sqrt(sum(!is.na(Glucose_AUC))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Glucose_AUC ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+auc_wide <- data %>%
+  select(Participant, Group, Timepoint, Glucose_AUC) %>%
+  pivot_wider(names_from = Timepoint, values_from = Glucose_AUC)
+
+auc_md_sd_within <- auc_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(auc_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Glucose_AUC), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 225 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Glucose_AUC, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Glucose_AUC - sd_Glucose_AUC, ymax = mean_Glucose_AUC + sd_Glucose_AUC),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Glucose_AUC, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = Glucose_AUC, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal Sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 2000, by = 500)) +
+  labs(
+    title = "Glucose AUC (OGTT)",
+    x     = NULL,
+    y     = expression("Blood glucose (mmol•"*L^-1*"•min"^-1*")")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_OGTT_total.docx", width=5,height=4)
+```
+
+#OGTT - incremental AUC
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  group_by(Group, Participant, Timepoint) %>%
+  mutate(Baseline = Glucose[Time == 0],
+         Glucose_delta = pmax (Glucose - Baseline, 0)) %>%
+  summarise(
+    Glucose_iAUC = AUC(x = Time, y = Glucose_delta, method = "trapezoid"),
+    .groups = "drop"
+  )
+
+data$Glucose_iAUC <- as.numeric(data$Glucose_iAUC)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Glucose_iAUC = mean(Glucose_iAUC, na.rm = TRUE),
+    sd_Glucose_iAUC   = sd(Glucose_iAUC, na.rm = TRUE),
+    se_Glucose_iAUC   = sd(Glucose_iAUC, na.rm = TRUE) / sqrt(sum(!is.na(Glucose_iAUC))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Glucose_iAUC ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+auc_wide <- data %>%
+  select(Participant, Group, Timepoint, Glucose_iAUC) %>%   
+  pivot_wider(names_from = Timepoint, values_from = Glucose_iAUC)
+
+md_sd_within <- auc_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Glucose_iAUC), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 75 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Glucose_iAUC, fill = Timepoint)) +
+  geom_hline(aes(yintercept = 0), colour = "black", size = 1) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Glucose_iAUC, ymax = mean_Glucose_iAUC + sd_Glucose_iAUC),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Glucose_iAUC, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = Glucose_iAUC, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 800, by = 200)) +
+  labs(
+    title = "Incremental glucose AUC (OGTT)",
+    x     = NULL,
+    y     = expression("Incremental blood glucose (mmol•"*L^-1*"•min"^-1*")")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_OGTT_incremental.docx", width=5,height=4)
+```
+
+GLUCOSE -TIMEPOINT
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+summary_data3 <- data %>%
+  group_by(Group, Timepoint, Time) %>%
+  summarise(
+    Mean_Glucose = mean(Glucose, na.rm = TRUE),
+    SD_Glucose = sd(Glucose, na.rm = TRUE),
+    SE_Insulin = sd(Glucose, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  )
+
+# Factorize variables for plotting and analysis
+data$Day <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group <- factor(data$Group, levels = c("NS", "IS"))
+data$Time <- factor(data$Time, levels = c("0", "15", "30", "45", "60", "90", "120"))
+
+summary_data3$Group <- factor(summary_data3$Group, levels = c("NS", "IS"))
+summary_data3$Time <- factor(summary_data3$Time, levels = c("0", "15", "30", "45", "60", "90", "120"))
+summary_data3$Timepoint <- factor(summary_data3$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+# Sorting and converting time to numeric for the model
+data <- data %>%
+  mutate(
+    Time_num = as.numeric(as.character(Time))  # 0, 15, 30, 45, 60, 90, 120
+  ) %>%
+  arrange(Participant, Timepoint, Time_num)
+
+# Linear mixed model to analyze insulin over time and group
+lme_Glucose_corr <- lme(
+  Glucose ~ Group * Timepoint * Time,     # Fixed effects: Group, Day, Time
+  random      = ~ 1 | Participant,  # Random intercept for participants
+  correlation = corAR1(form = ~ Time_num | Participant/Timepoint),  # AR1 correlation structure for repeated measures
+  data        = data,
+  method      = "REML",
+  na.action   = na.omit
+)
+
+summary(lme_Glucose_corr)
+
+# ============================================
+# A) Group Comparisons: AI/7D/RS vs BL for NS vs IS
+#    —— Using the lme_insulin_corr model ——
+# ============================================
+emm_group_by_timepoint_time <- emmeans(lme_Glucose_corr, ~ Group | Timepoint * Time)
+
+# NS vs IS; Combine all Day×Time comparisons and apply Holm correction
+cmp_group <- pairs(emm_group_by_timepoint_time)
+res_group_holm <- summary(
+  cmp_group,
+  infer   = c(TRUE, TRUE),
+  adjust  = "holm",
+  by      = NULL,     # No stratification
+  combine = TRUE      # Combine for same family adjustment
+)
+res_group_holm
+
+emm_timepoint_by_group_time <- emmeans(lme_Glucose_corr, ~ Timepoint | Group * Time)
+
+
+cmp_timepoint_vs_bl <- contrast(emm_timepoint_by_group_time, method = contr_list)
+
+# Holm adjustment for planned comparisons
+res_timepoint_planned_holm <- summary(
+  cmp_timepoint_vs_bl,
+  infer   = c(TRUE, TRUE),
+  adjust  = "holm",
+  by      = NULL,
+  combine = TRUE
+)
+res_timepoint_planned_holm
+
+summary_data3_plot <- summary_data3 %>%
+  mutate(ColorKey = case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "NS(D1)",
+    Timepoint == "AI" & Group == "IS" ~ "IS(D1)",
+    Timepoint == "7D" & Group == "NS" ~ "NS(D7)",
+    Timepoint == "7D" & Group == "IS" ~ "IS(D7)",
+    TRUE ~ as.character(Timepoint)
+  ))
+p <- ggplot(
+  summary_data3_plot,
+  aes(x = Time, y = Mean_Glucose, color = ColorKey, group = ColorKey)
+) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  geom_errorbar(
+    aes(ymin = Mean_Glucose, ymax = Mean_Glucose + SD_Glucose),
+    width = 0.2
+  ) +
+  facet_wrap(
+    ~ Group, strip.position = "bottom",
+    labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))
+  ) +
+  scale_color_manual(values = c(
+    "BL"    = "black",
+    "NS(D1)" = "#94C47D",
+    "IS(D1" = "#E9C61D",
+    "NS(D7)" = "#5D9542",
+    "IS(D7)" = "#F2B342",
+    "RS"    = "#9ACEFC"
+  )) +
+  coord_cartesian(ylim = c(0, NA)) +
+  labs(
+    title = "OGTT glucose curves",
+    x = "Time (min)",
+    y = "Glucose (mmol·L⁻¹)"
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title  = element_text(size = 18, hjust = 0.5, face = "plain"),
+    axis.title.y = element_text(size = 15, face = "plain"),
+    axis.title.x = element_text(size = 15, face = "plain"),
+    axis.text.x  = element_text(size = 13, face = "plain"),
+    axis.text.y  = element_text(size = 13, face = "plain"),
+    axis.line  = element_line(linewidth = 0.8, colour = "black"),
+    axis.ticks = element_line(linewidth = 0.7, colour = "black"),
+    panel.grid = element_blank(),
+    legend.position = "right",
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    strip.text = element_text(size = 15, face = "plain"),  
+    plot.margin = margin(t = 5, r = 20, b = 5, l = 5)
+  )
+
+print(p)
+export::graph2doc(file="Hanzhe_glucose_timepoint.docx", width=6,height=5)
+```
+
+#OGTT - total insulin AUC
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  group_by(Group, Participant, Timepoint) %>%
+  summarise(
+    Insulin_AUC = AUC(x = Time, y = Insulin, method = "trapezoid"),
+    .groups = "drop"
+  )
+
+data$Insulin_AUC <- as.numeric(data$Insulin_AUC)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Insulin_AUC = mean(Insulin_AUC, na.rm = TRUE),
+    sd_Insulin_AUC   = sd(Insulin_AUC, na.rm = TRUE),
+    se_Insulin_AUC   = sd(Insulin_AUC, na.rm = TRUE) / sqrt(sum(!is.na(Insulin_AUC))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Insulin_AUC ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+auc_wide <- data %>%
+  select(Participant, Group, Timepoint, Insulin_AUC) %>%
+  pivot_wider(names_from = Timepoint, values_from = Insulin_AUC)
+
+md_sd_within <- auc_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(md_sd_within)
+
+
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Insulin_AUC), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 125 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Insulin_AUC, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Insulin_AUC, ymax = mean_Insulin_AUC + sd_Insulin_AUC),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Insulin_AUC, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = Insulin_AUC, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 50000, by = 10000)) +
+  labs(
+    title = "Insulin AUC (OGTT)",
+    x     = NULL,
+    y     = expression("Insulin AUC (mU•L"^-1*"min"^-1*")")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_insulin_total.docx", width=5,height=4)
+```
+
+
+#OGTT - incremental insulin AUC
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  group_by(Group, Participant, Timepoint) %>%
+  mutate(Baseline = Insulin[Time == 0],
+         Insulin_delta = Insulin - Baseline) %>%
+  summarise(
+    Insulin_iAUC = AUC(x = Time, y = Insulin_delta, method = "trapezoid"),
+    .groups = "drop"
+  )
+
+data$Insulin_iAUC <- as.numeric(data$Insulin_iAUC)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_Insulin_iAUC = mean(Insulin_iAUC, na.rm = TRUE),
+    sd_Insulin_iAUC   = sd(Insulin_iAUC, na.rm = TRUE),
+    se_Insulin_iAUC   = sd(Insulin_iAUC, na.rm = TRUE) / sqrt(sum(!is.na(Insulin_iAUC))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(Insulin_iAUC ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+# 1) wide format: one row per Participant per Group
+ins_wide <- data %>%
+  select(Participant, Group, Timepoint, Insulin_iAUC) %>%
+  pivot_wider(names_from = Timepoint, values_from = Insulin_iAUC)
+
+# 2) within-group paired mean difference ± SD (AI-BL, 7D-BL, RS-BL)
+ins_md_sd_within <- ins_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(ins_md_sd_within)
+
+
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Insulin_iAUC), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 125 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_Insulin_iAUC, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_Insulin_iAUC, ymax = mean_Insulin_iAUC + sd_Insulin_iAUC),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = Insulin_iAUC, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data_plot,
+    mapping = aes(x = Timepoint, y = Insulin_iAUC, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c( "BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 50000, by = 10000)) +
+  labs(
+    title = "Incremental insulin AUC (OGTT)",
+    x     = NULL,
+    y     = expression("Incremental insulin AUC (mU•L"^-1*"min"^-1*")")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_insulin_incremental.docx", width=5,height=4)
+```
+each timepoint for insulin
+
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+# =========================
+# 1) 汇总：Insulin 曲线均值±SD
+# =========================
+summary_ins <- data %>%
+  group_by(Group, Timepoint, Time) %>%
+  summarise(
+    Mean_Insulin = mean(Insulin, na.rm = TRUE),
+    SD_Insulin   = sd(Insulin, na.rm = TRUE),
+    SE_Insulin   = sd(Insulin, na.rm = TRUE) / sqrt(sum(!is.na(Insulin))),
+    .groups = "drop"
+  )
+
+# 因子顺序（用于绘图 + emmeans）
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Time      <- factor(data$Time, levels = c("0","15","30","45","60","90","120"))
+
+summary_ins$Group     <- factor(summary_ins$Group, levels = c("NS", "IS"))
+summary_ins$Timepoint <- factor(summary_ins$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+summary_ins$Time      <- factor(summary_ins$Time, levels = c("0","15","30","45","60","90","120"))
+
+# AR(1) 相关结构需要一个有序数值时间
+data <- data %>%
+  mutate(Time_num = as.numeric(as.character(Time))) %>%
+  arrange(Participant, Timepoint, Time_num)
+
+# =========================
+# 2) LME：Insulin ~ Group*Timepoint*Time + AR1
+# =========================
+lme_Insulin_corr <- lme(
+  Insulin ~ Group * Timepoint * Time,
+  random      = ~ 1 | Participant,
+  correlation = corAR1(form = ~ Time_num | Participant/Timepoint),
+  data        = data,
+  method      = "REML",
+  na.action   = na.omit
+)
+
+summary(lme_Insulin_corr)
+
+# =========================
+# 3) emmeans：组间 / 组内对比（按你原来的逻辑）
+# =========================
+
+# (A) 组间：每个 Timepoint×Time 下 NS vs IS
+emm_group_by_tp_time <- emmeans(lme_Insulin_corr, ~ Group | Timepoint * Time)
+
+res_group_holm <- summary(
+  pairs(emm_group_by_tp_time),
+  infer   = c(TRUE, TRUE),
+  adjust  = "holm",
+  by      = NULL,
+  combine = TRUE
+)
+res_group_holm
+
+# (B) 组内：每个 Group×Time 下 (AI/7D/RS) vs BL 的 planned contrasts
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+emm_tp_by_group_time <- emmeans(lme_Insulin_corr, ~ Timepoint | Group * Time)
+
+res_tp_planned_holm <- summary(
+  contrast(emm_tp_by_group_time, method = contr_list),
+  infer   = c(TRUE, TRUE),
+  adjust  = "holm",
+  by      = NULL,
+  combine = TRUE
+)
+res_tp_planned_holm
+
+# =========================
+# 4) 作图：Insulin 曲线（颜色规则同你 Glucose）
+# =========================
+summary_ins_plot <- summary_ins %>%
+  mutate(ColorKey = case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+    Timepoint == "AI" & Group == "NS" ~ "NS(D1)",
+    Timepoint == "AI" & Group == "IS" ~ "IS(D1)",
+    Timepoint == "7D" & Group == "NS" ~ "NS(D7)",
+    Timepoint == "7D" & Group == "IS" ~ "IS(D7)",
+    TRUE ~ as.character(Timepoint)
+  ))
+
+p_ins <- ggplot(summary_ins_plot,
+                aes(x = Time, y = Mean_Insulin, color = ColorKey, group = ColorKey)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  geom_errorbar(
+    aes(ymin = Mean_Insulin , ymax = Mean_Insulin + SD_Insulin),
+    width = 0.2
+  ) +
+  facet_wrap(~ Group, strip.position = "bottom",
+             labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_color_manual(values = c(
+    "BL"    = "black",
+    "NS(D1)" = "#94C47D",
+    "IS(D1)" = "#E9C61D",
+    "NS(D7)" = "#5D9542",
+    "IS(D7)" = "#F2B342",
+    "RS"    = "#9ACEFC"
+  )) +
+  coord_cartesian(ylim = c(0, NA)) +
+  labs(
+    title = "OGTT insulin Curves",
+    x = "Time (min)",
+    y = "Insulin (mU·L⁻1) "
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title = element_text(size = 18,  hjust = 0.5),
+    axis.title.y = element_text(size = 15 ),
+    axis.title.x = element_text(size = 15),
+    axis.text.x = element_text(size = 13),
+    axis.text.y = element_text(size = 13),
+    axis.line = element_line(linewidth = 0.8, colour = "black"),
+    axis.ticks = element_line(linewidth = 0.7, colour = "black"),
+    panel.grid = element_blank(),
+    legend.position = "right",
+    strip.placement = "outside",
+    strip.background = element_blank(),
+    strip.text = element_text( size = 15),
+    plot.margin = margin(t = 5, r = 20, b = 5, l = 5)
+  )
+
+print(p_ins)
+
+
+export::graph2doc(p_ins, file="Hanzhe_insulin_timepoint.docx", width=6, height=5)
+```
+
+#Matsuda insulin sensitivity index
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  mutate(
+    Glucose_mgdL = Glucose * 18
+  )
+
+data <- data %>%
+  group_by(Participant, Timepoint, Group) %>%
+  summarise(
+    FPG_mgdL        = dplyr::first(Glucose_mgdL[Time == 0], default = NA_real_),
+    FPI_mU          = dplyr::first(Insulin[Time == 0], default = NA_real_),
+    mean_glucose_mgdL = mean(Glucose_mgdL, na.rm = TRUE),
+    mean_insulin_mU   = mean(Insulin, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    ISI_Matsuda = 10000 / sqrt(FPG_mgdL * FPI_mU * mean_glucose_mgdL * mean_insulin_mU)
+  )
+
+data$ISI_Matsuda <- as.numeric(data$ISI_Matsuda)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_ISI_Matsuda = mean(ISI_Matsuda, na.rm = TRUE),
+    sd_ISI_Matsuda   = sd(ISI_Matsuda, na.rm = TRUE),
+    se_ISI_Matsuda   = sd(ISI_Matsuda, na.rm = TRUE) / sqrt(sum(!is.na(ISI_Matsuda))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(ISI_Matsuda ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+isi_wide <- data %>%
+  select(Participant, Group, Timepoint, ISI_Matsuda) %>%
+  pivot_wider(names_from = Timepoint, values_from = ISI_Matsuda)
+
+isi_md_sd_within <- isi_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(isi_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(ISI_Matsuda), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 4 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_ISI_Matsuda, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_ISI_Matsuda, ymax = mean_ISI_Matsuda + sd_ISI_Matsuda),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = ISI_Matsuda, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = ISI_Matsuda, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08)),
+                     breaks = seq(0, 40, by = 5)) +
+  labs(
+    title = "Matsuda insulin sensitivity index (OGTT)",
+    x     = NULL,
+    y     = expression("Matsuda insulin sensitivity index (a.u.)")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_Matsuda.docx", width=5,height=4)
+```
+
+#HOMA-IR (OGTT)
+```{r}
+data <- read.xlsx("OGTT_FINAL.xlsx")
+
+data <- data %>%
+  group_by(Group, Participant, Timepoint) %>%
+  summarise(
+    FPG_mmolL = dplyr::first(Glucose[Time == 0],  default = NA_real_),
+    FPI_mU    = dplyr::first(Insulin[Time == 0],  default = NA_real_),
+    .groups   = "drop"
+  ) %>%
+  mutate(
+    HOMA_IR = (FPG_mmolL * FPI_mU) / 22.5
+  )
+
+data$HOMA_IR <- as.numeric(data$HOMA_IR)
+data$Timepoint <- factor(data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+data$Group     <- factor(data$Group, levels = c("NS", "IS"))
+data$Participant <- as.factor(as.character(data$Participant))
+
+#Summary stats for plotting
+summary_data <- data %>%
+  group_by(Group, Timepoint) %>%
+  summarise(
+    mean_HOMA_IR = mean(HOMA_IR, na.rm = TRUE),
+    sd_HOMA_IR   = sd(HOMA_IR, na.rm = TRUE),
+    se_HOMA_IR   = sd(HOMA_IR, na.rm = TRUE) / sqrt(sum(!is.na(HOMA_IR))),
+    .groups = "drop"
+  )
+
+summary_data$Timepoint <- factor(summary_data$Timepoint, levels = c("BL", "AI", "7D", "RS"))
+
+#Linear mixed model (lme4::lmer)
+model <- lmer(HOMA_IR ~ Timepoint * Group + (1 | Participant), data)
+
+summary(model)
+
+#Checking residuals of the model (do we need to use nlme::lme or is lme4::lmer fine)
+plot(model)
+qqnorm(residuals(model))
+
+resid_df <- data %>%
+  mutate(resid = residuals(model)) 
+
+#If flat line or directional change, then we need lme
+ggplot(resid_df, aes(x = as.numeric(Timepoint), y = resid, group = Participant)) +
+  geom_line(alpha = 0.5) +
+  geom_point() +
+  facet_wrap(~ Group)
+
+#Within-group planned contrasts: AI/7D/RS vs BL
+emm_time_by_group <- emmeans(model, ~ Timepoint | Group)
+
+#Order levels: c("BL","AI","7D","RS")
+contr_list <- list(
+  "AI - BL" = c(-1,  1,  0,  0),
+  "7D - BL" = c(-1,  0,  1,  0),
+  "RS - BL" = c(-1,  0,  0,  1)
+)
+
+#Holm adjustment (within groups)
+res_within_group <- summary(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE),
+  by     = "Group"
+)
+
+print(res_within_group)
+
+cis_within_group <- confint(
+  contrast(emm_time_by_group, method = contr_list),
+  adjust = "none"
+)
+
+print(cis_within_group)
+
+#Between-group planned contrasts: IS vs NS
+emm_group_by_time <- emmeans(model, ~ Group | Timepoint)
+
+between_group_time <- summary(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "holm", #won't automatically adjust
+  infer  = c(TRUE, TRUE)
+)
+
+between_group_time
+
+#Holm adjustment (between groups)
+between_group_time$p.value<- p.adjust(between_group_time$p.value, method = "holm")
+
+cis_between_group <- confint(
+  contrast(emm_group_by_time, method = "revpairwise"),
+  adjust = "none"
+)
+
+print(cis_between_group)
+
+homa_wide <- data %>%
+  select(Participant, Group, Timepoint, HOMA_IR) %>%
+  pivot_wider(names_from = Timepoint, values_from = HOMA_IR)
+
+homa_md_sd_within <- homa_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_AI_BL  = sum(!is.na(AI) & !is.na(BL)),
+    md_AI_BL = mean(AI - BL, na.rm = TRUE),
+    sd_AI_BL = sd(AI - BL, na.rm = TRUE),
+
+    n_7D_BL  = sum(!is.na(`7D`) & !is.na(BL)),
+    md_7D_BL = mean(`7D` - BL, na.rm = TRUE),
+    sd_7D_BL = sd(`7D` - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `AI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_AI_BL, sd_AI_BL),
+    `7D - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_7D_BL, sd_7D_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL)
+  )
+
+print(homa_md_sd_within)
+
+#create p-value annotations
+pvals_df <- as.data.frame(res_within_group) %>%
+  mutate(
+    Timepoint = sub(" - BL", "", contrast),
+    start = "BL",
+    end = Timepoint,
+    label = ifelse(
+      p.value < 0.001,
+      "p < 0.001",
+      paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  dplyr::filter(p.value < 0.05) %>% #This removes non-significant ones
+  dplyr::select(Group, start, end, label)
+
+y_positions <- data %>%
+  group_by(Group) %>%
+  summarise(y_base = max(HOMA_IR), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(
+    y_pos = y_base + 1 * row_number()
+  ) %>%
+  ungroup() %>%
+  dplyr::select(-y_base)
+
+data_plot <- data %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Timepoint == "BL" ~ "BL",
+    Timepoint == "RS" ~ "RS",
+   Timepoint == "AI" & Group == "NS" ~ "AI_NS",
+   Timepoint == "AI" & Group == "IS" ~ "AI_IS",
+   Timepoint == "7D" & Group == "NS" ~ "7D_NS",
+   Timepoint == "7D" & Group == "IS" ~ "7D_IS",
+   
+    TRUE ~ as.character(Timepoint)
+  ))
+
+ggplot(summary_data, aes(x = Timepoint, y = mean_HOMA_IR, fill = Timepoint)) +
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_HOMA_IR, ymax = mean_HOMA_IR + sd_HOMA_IR),
+    width = 0.5,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  geom_line(
+    data = data,
+    mapping = aes(x = Timepoint, y = HOMA_IR, group = Participant),
+    inherit.aes = FALSE,
+    color       = "black",
+    alpha       = 0.35,
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = data_plot,
+    mapping = aes(x = Timepoint, y = HOMA_IR, fill = DotFill),
+    size        = 2.8,
+    shape       = 21,
+    color       = "black",
+    stroke      = 0.6,
+    alpha       = 0.7,
+    inherit.aes = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "AI" = "D1", "7D" = "D7", "RS" = "RS")) +
+  facet_wrap(~ Group, strip.position = "bottom",
+               labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))) +
+  scale_fill_manual(values =  c("BL" = "black", "AI_NS" = "#94C47D", "AI_IS" = "#E9C61D","7D_NS" = "#5D9542","7D_IS" = "#F2B342",  "RS" = "#9ACEFC")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12)),
+                     breaks = seq(0, 8, by = 1)) +
+  labs(
+    title = expression(atop("Homeostatic Model Assessment", "of Insulin Resistance")),
+    x     = NULL,
+    y     = expression("HOMA-IR (a.u.)")
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  ) +
+  geom_signif(data = pvals_df,
+              aes(y_position = y_pos, xmin = start, xmax = end,
+              annotations = label),
+              tip_length = 0.035, family = "sans", size= 0.7, textsize=5, vjust = -0.25,
+              manual = TRUE, inherit.aes = FALSE)
+
+export::graph2doc(file="Hanzhe_HOMAIR.docx", width=5,height=4)
+```
+
+#Interstitial glucose for AS and IS (averages for BL, AI, D7, and RS) (CGM)
+```{r}
+data <- read.xlsx("CGM.xlsx")
+
+data$Stage <- factor(data$Stage, levels = c("BL", "SI", "RS"))
+
+data <- data %>%
+  mutate(
+    datetime = as.POSIXct((as.numeric(Date) + as.numeric(Time)) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    datetime_shifted = datetime - hours(7),
+    shifted_day = as.Date(datetime_shifted),
+    time_minutes = as.numeric(difftime(
+      datetime_shifted, floor_date(datetime_shifted, unit = "day"), units = "mins"
+    ))
+  ) %>%
+  arrange(Participant, datetime)
+
+data <- data %>%
+  group_by(Participant) %>%
+  mutate(Day07 = paste("Day", dense_rank(shifted_day))) %>%
+  ungroup()
+
+data$Day07 <- factor(data$Day07, levels = paste("Day", 1:13))
+
+daily_counts <- data %>%
+  dplyr::filter(!is.na(Glucose), !is.na(Day07)) %>%
+  mutate(bin5 = floor_date(datetime_shifted, "5 mins")) %>%
+  group_by(Participant, Day07) %>%
+  summarise(n_readings = n_distinct(bin5), .groups = "drop")
+
+threshold <- 0.7 * 288
+
+qualified_days <- daily_counts %>%
+  dplyr::filter(
+    n_readings >= threshold |
+    Day07 == "Day 13"
+  ) %>%
+  dplyr::select(Participant, Day07)
+filtered_data <- data %>%
+  inner_join(qualified_days, by = c("Participant", "Day07"))
+
+mean_glucose_by_subject <- filtered_data %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    Mean_Glucose = mean(Glucose, na.rm = TRUE),
+    CV = 100 * sd(Glucose, na.rm = TRUE) / mean(Glucose, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+key_days <- paste("Day", 2:13)
+analysis_data <- mean_glucose_by_subject %>%
+  dplyr::filter(Day07 %in% key_days)
+
+selected_days <- filtered_data %>%
+  dplyr::filter(Day07 %in% paste("Day", 2:13)) %>%
+  arrange(Participant, datetime_shifted)
+
+mean_glucose_5min_intervals <- selected_days %>%
+  mutate(bin_start = floor_date(datetime_shifted, unit = "5 mins")) %>%
+  group_by(Participant, Group, Day07, bin_start) %>%
+  summarise(Mean_Glucose = mean(Glucose, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Time_minutes = as.numeric(difftime(
+      bin_start, floor_date(bin_start, unit = "day"), units = "mins"
+    )),
+    Interval_Index = Time_minutes/5 + 1L,
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60)
+  )
+
+mean_glucose_summary_5min <- mean_glucose_5min_intervals %>%
+  group_by(Group, Day07, Time_minutes) %>%
+  summarise(
+    Group_Mean_Glucose = mean(Mean_Glucose, na.rm = TRUE),
+    SE = sd(Mean_Glucose, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  complete(
+    Time_minutes = seq(0, 1440, by = 5),
+    nesting(Day07, Group),
+    fill = list(Group_Mean_Glucose = NA_real_, SE = NA_real_)
+  ) %>%
+  mutate(
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+make_plot <- function(grp, ttl){
+
+  dfp <- plot_df %>%
+    filter(Group == grp) %>%
+    arrange(Day07, Time_minutes) %>%
+    mutate(
+      StageKey = dplyr::case_when(
+        Day07 == "Day 2"  ~ "BL",
+        Day07 == "Day 13" ~ "RS",
+        Day07 == "Day 4"  ~ ifelse(grp == "NS", "AI_NS", "AI_IS"),
+        Day07 == "Day 9"  ~ ifelse(grp == "NS", "7D_NS", "7D_IS"),
+        TRUE ~ as.character(Day07)
+      )
+    )
+
+  ggplot(dfp, aes(x = Time_minutes, y = Group_Mean_Glucose,
+                  group = StageKey, color = StageKey, fill = StageKey)) +
+    geom_ribbon(aes(ymin = Group_Mean_Glucose - SE,
+                    ymax = Group_Mean_Glucose + SE),
+                colour = NA, alpha = 0.25, na.rm = TRUE) +
+    geom_line(linewidth = 1.3, na.rm = TRUE) +
+
+    
+    scale_color_manual(values = c(
+      "BL"    = "black",
+      "AI_NS" = "#94C47D",
+      "AI_IS" = "#E9C61D",
+      "7D_NS" = "#5D9542",
+      "7D_IS" = "#F2B342",
+      "RS"    = "#9ACEFC"
+    ),
+    breaks = c("BL","AI_NS","AI_IS","7D_NS","7D_IS","RS"),
+    labels = c("BL","D1","D1","D7","D7","RS"),
+    name = "Stage") +
+
+    scale_fill_manual(values = c(
+      "BL"    = "black",
+      "AI_NS" = "#94C47D",
+      "AI_IS" = "#E9C61D",
+      "7D_NS" = "#5D9542",
+      "7D_IS" = "#F2B342",
+      "RS"    = "#9ACEFC"
+    ),
+    breaks = c("BL","AI_NS","AI_IS","7D_NS","7D_IS","RS"),
+    labels = c("BL","D1","D1","D7","D7","RS"),
+    name = "Stage") +
+
+   
+  scale_x_continuous(
+  limits = c(0, 1440),
+  expand = expansion(mult = c(0, 0)),
+  breaks = c(0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1320, 1440),
+  labels = c("07:00","09:00","11:00","13:00","15:00","17:00","19:00","21:00",
+             "23:00","01:00","03:00","05:00","07:00")
+  )+
+
+    ggbreak::scale_y_break(c(0.5, 3.5)) +
+    scale_y_continuous(limits = c(0, ymax),
+                       breaks = seq(0, 10, by = 2),
+                       expand = expansion(mult = c(0, 0.02))) +
+    labs(title = ttl,
+         x = "Time of day",
+         y = expression("Interstitial glucose (mmol•L"^-1*")")) +
+    theme_classic(base_size = 18) +
+    theme(
+      plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+      axis.title = element_text(size = 16, face = "bold"),
+      axis.text.x = element_text(size = 13, angle = 30, hjust = 1),
+      axis.text.y = element_text(size = 13),
+      axis.text.y.right = element_blank(),
+      axis.ticks.y.right = element_blank(),
+      axis.line.y.right = element_blank(),
+      legend.title = element_text(size = 14, face = "bold"),
+      legend.text = element_text(size = 13),
+      legend.position = "top",
+      legend.justification = "center",
+      plot.margin = margin(t = 8, r = 12, b = 8, l = 12)
+    )
+}
+
+make_plot("NS", "Interstitial glucose from CGM (NS)")
+export::graph2doc(file="Hanzhe_NS_interstitial.docx", width=7,height=5)
+
+make_plot("IS", "Interstitial glucose from CGM (SR)")
+export::graph2doc(file="Hanzhe_IS_interstitial.docx", width=7,height=5)
+
+```

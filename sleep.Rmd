@@ -1,0 +1,545 @@
+---
+title: "Untitled"
+output: html_document
+date: "2025-06-01"
+---
+
+
+
+```{r setup, include=FALSE}
+library(DescTools)
+library(openxlsx)
+library(ggplot2)
+library(dplyr)
+library(afex)
+library(emmeans)
+library(ggsignif)
+library(lme4)
+library(tidyr)
+data3 <- read.xlsx("/Users/s4645765/Desktop/sleep data.xlsx")
+
+data3 <- data3 %>%
+  mutate(
+    Group       = factor(Group, levels = c("NS", "IS")),
+    Stage       = factor(Stage, levels = c("BL", "SI", "RS")),
+    Participant = as.factor(Participant),
+    Sleep.time  = as.numeric(Sleep.time)
+  )
+
+# =========================
+# 2) Summary stats for plotting (mean ± SD)
+# =========================
+Sleep_results <- data3 %>%
+  group_by(Group, Stage) %>%
+  summarise(
+    mean_sleep = mean(Sleep.time, na.rm = TRUE),
+    sd_sleep   = sd(Sleep.time,   na.rm = TRUE),
+    se_sleep   = sd_sleep / sqrt(sum(!is.na(Sleep.time))),
+    n          = sum(!is.na(Sleep.time)),
+    .groups    = "drop"
+  )
+
+# =========================
+# 3) Linear mixed model (same structure as CS)
+#    Sleep.time ~ Stage * Group + (1 | Participant)
+# =========================
+model_sleep <- lmer(Sleep.time ~ Stage * Group + (1 | Participant), data = data3)
+summary(model_sleep)
+
+# =========================
+# 4A) Within-group planned contrasts (Holm)
+#     SI-BL, RS-BL, SI-RS within each Group
+# =========================
+emm_stage_by_group <- emmeans(model_sleep, ~ Stage | Group)
+
+contr_list_sleep <- list(
+  "SI - BL" = c(-1,  1,  0),
+  "RS - BL" = c(-1,  0,  1),
+  "SI - RS" = c( 0,  1, -1)
+)
+
+res_within_sleep <- summary(
+  contrast(emm_stage_by_group, method = contr_list_sleep),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_within_sleep)
+
+emm_group_by_stage <- emmeans(model_sleep, ~ Group | Stage)
+
+res_between_sleep <- summary(
+  pairs(emm_group_by_stage, reverse = TRUE),  
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_between_sleep)
+
+
+within_contr_sleep <- contrast(emm_stage_by_group, method = contr_list_sleep)
+
+
+emm_group_by_stage <- emmeans(model_sleep, ~ Group | Stage)
+between_contr_sleep <- pairs(emm_group_by_stage, reverse = TRUE)
+
+
+res_within_sleep <- summary(within_contr_sleep, adjust = "holm", infer = c(TRUE, TRUE))
+print(res_within_sleep)
+
+res_between_sleep <- summary(between_contr_sleep, adjust = "holm", infer = c(TRUE, TRUE))
+print(res_between_sleep)
+
+
+cis_within_sleep <- confint(within_contr_sleep, adjust = "none")
+print(cis_within_sleep)
+
+cis_between_sleep <- confint(between_contr_sleep, adjust = "none")
+print(cis_between_sleep)
+
+sleep_wide <- data3 %>%
+  select(Participant, Group, Stage, Sleep.time) %>%
+  pivot_wider(names_from = Stage, values_from = Sleep.time)
+
+sleep_md_sd <- sleep_wide %>%
+  group_by(Group) %>%
+  summarise(
+    n_SI_BL  = sum(!is.na(SI) & !is.na(BL)),
+    md_SI_BL = mean(SI - BL, na.rm = TRUE),
+    sd_SI_BL = sd(SI - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+
+    n_SI_RS  = sum(!is.na(SI) & !is.na(RS)),
+    md_SI_RS = mean(SI - RS, na.rm = TRUE),
+    sd_SI_RS = sd(SI - RS, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `SI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_BL, sd_SI_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL),
+    `SI - RS (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_RS, sd_SI_RS)
+  )
+
+print(sleep_md_sd)
+
+# =========================
+# 4B) Build p-value annotation df (ONLY significant)
+# =========================
+pvals_df <- as.data.frame(res_within_sleep) %>%
+  mutate(
+    end   = sub(" - BL", "", contrast),   
+    start = ifelse(grepl(" - BL$", contrast), "BL", "SI"),
+    end   = ifelse(contrast == "SI - RS", "RS", end),
+    label = case_when(
+      p.value < 0.001 ~ "p < 0.001",
+      TRUE            ~ paste0("p = ", signif(p.value, 2))
+    )
+  ) %>%
+  filter(p.value < 0.05) %>%
+  select(Group, start, end, label)
+
+# y positions: place brackets above max observed Sleep.time within each Group
+y_positions <- data3 %>%
+  group_by(Group) %>%
+  summarise(y_base = max(Sleep.time, na.rm = TRUE), .groups = "drop")
+
+pvals_df <- pvals_df %>%
+  left_join(y_positions, by = "Group") %>%
+  group_by(Group) %>%
+  mutate(y_pos = y_base + 50 * row_number())  %>%
+  ungroup() %>%
+  select(-y_base)
+
+print(pvals_df)
+
+data3_plot <- data3 %>%
+  dplyr::mutate(DotFill = dplyr::case_when(
+    Stage == "BL" ~ "BL",
+    Stage == "RS" ~ "RS",
+    Stage == "SI" & Group == "NS" ~ "SI_NS",
+    Stage == "SI" & Group == "IS" ~ "SI_IS",
+    TRUE ~ as.character(Stage)
+  ))
+
+p_sleep <- ggplot(Sleep_results, aes(x = Stage, y = mean_sleep)) +
+  # Bars: white fill, outline color by Group
+  geom_bar(
+    stat = "identity",
+    width = 0.7,
+    color = "black",
+    fill = "white",
+    alpha = 0.55,
+    show.legend = FALSE
+
+  ) +
+  geom_errorbar(
+    aes(ymin = mean_sleep - sd_sleep, ymax = mean_sleep + sd_sleep),
+    width     = 0.5,
+    color     = "black",
+    linewidth = 0.5
+  ) +
+  # Individual lines (keep black)
+  geom_line(
+    data = data3,
+    mapping = aes(x = Stage, y = Sleep.time, group = Participant),
+    inherit.aes = FALSE,
+    color     = "black",
+    alpha     = 0.35,
+    linewidth = 0.5
+  ) +
+  # Dots: Stage colors (use fill so it doesn't clash with bar outline color)
+    geom_point(
+    data = data3_plot,
+    mapping = aes(x = Stage, y = Sleep.time, fill = DotFill),
+    inherit.aes = FALSE,
+    size   = 2.8,
+    shape  = 21,
+    color  = "black",
+    stroke = 0.6,
+    alpha  = 0.7,
+    show.legend = FALSE
+  ) +
+  scale_x_discrete(labels = c("BL" = "BL", "SI" = "SI", "RS" = "RS")) +
+  facet_wrap(
+    ~ Group,
+    strip.position = "bottom",
+    labeller = labeller(Group = c(NS = "Normal sleep", IS = "Sleep restriction"))
+  ) +
+  scale_fill_manual(values = c(
+    BL    = "black",
+    SI_NS = "#5D9542",
+    SI_IS = "#F2B342",
+    RS    = "#9ACEFC"
+  )) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.08))) +
+  labs(
+    title = "Sleep Duration",
+    x     = NULL,
+    y     = "Sleep Duration (min)"
+
+  ) +
+  theme_classic(base_size = 15) +
+  theme(
+    plot.title       = element_text(size = 18, hjust = 0.5),
+    axis.title.y     = element_text(size = 14),
+    axis.text.x      = element_text(size = 14),
+    axis.text.y      = element_text(size = 14),
+    strip.placement  = "outside",
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 15),
+    panel.grid       = element_blank(),
+    legend.position  = "none",
+    plot.margin      = margin(t = 5, r = 20, b = 5, l = 5)
+  )
+
+# Add brackets only if there are significant contrasts
+if (exists("pvals_df") && nrow(pvals_df) > 0) {
+  p_sleep <- p_sleep +
+    geom_signif(
+      data = pvals_df,
+      aes(y_position = y_pos, xmin = start, xmax = end, annotations = label),
+      tip_length  = 0.035,
+      family      = "sans",
+      size        = 0.7,
+      textsize    = 5,
+      vjust       = -0.25,
+      manual      = TRUE,
+      inherit.aes = FALSE
+    )
+}
+
+print(p_sleep)
+
+
+```
+
+
+```{r setup, include=FALSE}
+data3 <- data3 %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),       
+    Stage = factor(Stage, levels = c("BL", "SI", "RS")), 
+  
+  )
+
+
+Latency_results <- data3 %>%
+  group_by(Group, Stage) %>%
+  summarise(
+    sleep_latency = mean(Sleep.latency, na.rm = TRUE),
+    sd_latency    = sd(Sleep.latency, na.rm = TRUE),
+    se_latency    = sd(Sleep.latency, na.rm = TRUE) / sqrt(sum(!is.na(Sleep.latency))),
+    n_nonmiss     = sum(!is.na(Sleep.latency)),
+    .groups       = "drop"
+  )
+
+model_latency <- lmer(Sleep.latency ~ Stage * Group + (1 | Participant), data = data3)
+summary(model_latency)
+
+# -------------------------
+# 4A) Within-group planned contrasts (Holm): SI-BL, RS-BL, SI-RS within each Group
+# -------------------------
+emm_stage_by_group <- emmeans(model_latency, ~ Stage | Group)
+
+contr_list_latency <- list(
+  "SI - BL" = c(-1,  1,  0),
+  "RS - BL" = c(-1,  0,  1),
+  "SI - RS" = c( 0,  1, -1)
+)
+
+res_within_latency <- summary(
+  contrast(emm_stage_by_group, method = contr_list_latency),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(res_within_latency)
+within_df_latency <- as.data.frame(res_within_latency)
+
+# -------------------------
+# 4B) Between-group contrasts (Holm): IS - NS within each Stage
+# -------------------------
+emm_group_by_stage <- emmeans(model_latency, ~ Group | Stage)
+
+res_between_latency <- summary(
+  pairs(emm_group_by_stage, reverse = TRUE),  # reverse => IS - NS
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(res_between_latency)
+
+between_df_latency <- as.data.frame(res_between_latency)
+
+within_contr_latency <- contrast(emm_stage_by_group, method = contr_list_latency)
+
+between_contr_latency <- pairs(emm_group_by_stage, reverse = TRUE)
+
+
+cis_within_latency <- confint(within_contr_latency, adjust = "none")
+print(cis_within_latency)
+
+cis_between_latency <- confint(between_contr_latency, adjust = "none")
+print(cis_between_latency)
+
+sleep_wide1 <- data3 %>%
+  select(Participant, Group, Stage, Sleep.latency) %>%
+  pivot_wider(names_from = Stage, values_from = Sleep.latency)
+
+latency_md_sd <- sleep_wide1 %>%
+  group_by(Group) %>%
+  summarise(
+    n_SI_BL  = sum(!is.na(SI) & !is.na(BL)),
+    md_SI_BL = mean(SI - BL, na.rm = TRUE),
+    sd_SI_BL = sd(SI - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+
+    n_SI_RS  = sum(!is.na(SI) & !is.na(RS)),
+    md_SI_RS = mean(SI - RS, na.rm = TRUE),
+    sd_SI_RS = sd(SI - RS, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `SI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_BL, sd_SI_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL),
+    `SI - RS (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_RS, sd_SI_RS)
+  )
+
+print(latency_md_sd)
+
+
+```
+
+
+```{r setup, include=FALSE}
+# 3. Factor levels & figure labels
+# ------------------------------------------------------
+data3 <- data3 %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),        # NS → IS
+    Stage = factor(Stage, levels = c("BL", "SI", "RS")),  # BL → SI → RS
+  )
+
+# ------------------------------------------------------
+# 4. Descriptive statistics (mean ± SE)
+# ------------------------------------------------------
+Efficiency_results <- data3 %>%
+  group_by(Group, Stage) %>%
+  summarise(
+    sleep_efficiency = mean(Sleep.efficiency, na.rm = TRUE),
+    sd_efficiency    = sd(Sleep.efficiency, na.rm = TRUE),
+    se_efficiency    = sd(Sleep.efficiency, na.rm = TRUE) /
+                       sqrt(sum(!is.na(Sleep.efficiency))),
+    n_nonmiss        = sum(!is.na(Sleep.efficiency)),
+    .groups          = "drop"
+  )
+
+model_efficiency <- lmer(
+  Sleep.efficiency ~ Stage * Group + (1 | Participant),
+  data = data3
+)
+
+summary(model_efficiency)
+
+# -------------------------
+# 2A) Within-group planned contrasts (Holm): SI-BL, RS-BL, SI-RS within each Group
+# -------------------------
+emm_stage_by_group_eff <- emmeans(model_efficiency, ~ Stage | Group)
+
+contr_list_efficiency <- list(
+  "SI - BL" = c(-1,  1,  0),
+  "RS - BL" = c(-1,  0,  1),
+  "SI - RS" = c( 0,  1, -1)
+)
+
+res_within_efficiency <- summary(
+  contrast(emm_stage_by_group_eff, method = contr_list_efficiency),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_within_efficiency)
+within_df_efficiency <- as.data.frame(res_within_efficiency)
+
+# -------------------------
+# 2B) Between-group contrasts (Holm): IS - NS within each Stage
+# -------------------------
+emm_group_by_stage_eff <- emmeans(model_efficiency, ~ Group | Stage)
+
+res_between_efficiency <- summary(
+  pairs(emm_group_by_stage_eff, reverse = TRUE),  # IS - NS
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_between_efficiency)
+
+within_contr_efficiency <- contrast(
+  emm_stage_by_group_eff,
+  method = contr_list_efficiency
+)
+
+between_contr_efficiency <- pairs(
+  emm_group_by_stage_eff,
+  reverse = TRUE
+)
+
+
+cis_within_efficiency <- confint(within_contr_efficiency, adjust = "none")
+print(cis_within_efficiency)
+
+cis_between_efficiency <- confint(between_contr_efficiency, adjust = "none")
+print(cis_between_efficiency)
+
+
+
+```
+
+
+```{r setup, include=FALSE}
+data3 <- data3 %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),        # NS → IS
+    Stage = factor(Stage, levels = c("BL", "SI", "RS")),  # BL → SI → RS
+    Group_fig = factor(
+      Group,
+      levels = c("NS", "IS"),
+      labels = c("AS", "IS")                              # NS shown as AS
+    )
+  )
+
+# ------------------------------------------------------
+# 4. Descriptive statistics (mean ± SE)
+# ------------------------------------------------------
+WASO_results <- data3 %>%
+  group_by(Group, Stage) %>%
+  summarise(
+    waso_mean = mean(WASO, na.rm = TRUE),
+    waso_sd   = sd(WASO, na.rm = TRUE),
+    waso_se   = sd(WASO, na.rm = TRUE) / sqrt(sum(!is.na(WASO))),
+    n_nonmiss = sum(!is.na(WASO)),
+    .groups   = "drop"
+  )
+
+model_waso <- lmer(WASO ~ Stage * Group + (1 | Participant), data = data3)
+
+
+summary(model_waso)
+
+# ------------------------------------------------------
+# 6A) Within-group planned contrasts (Holm): SI-BL, RS-BL, SI-RS within each Group
+# ------------------------------------------------------
+emm_stage_by_group_waso <- emmeans(model_waso, ~ Stage | Group)
+
+contr_list_waso <- list(
+  "SI - BL" = c(-1,  1,  0),
+  "RS - BL" = c(-1,  0,  1),
+  "SI - RS" = c( 0,  1, -1)
+)
+
+res_within_waso <- summary(
+  contrast(emm_stage_by_group_waso, method = contr_list_waso),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_within_waso)
+within_df_waso <- as.data.frame(res_within_waso)
+
+# ------------------------------------------------------
+# 6B) Between-group contrasts (Holm): IS - NS within each Stage
+# ------------------------------------------------------
+emm_group_by_stage_waso <- emmeans(model_waso, ~ Group | Stage)
+
+res_between_waso <- summary(
+  pairs(emm_group_by_stage_waso, reverse = TRUE),  # reverse => IS - NS
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(res_between_waso)
+between_df_waso <- as.data.frame(res_between_waso)
+
+within_contr_waso <- contrast(emm_stage_by_group_waso, method = contr_list_waso)
+between_contr_waso <- pairs(emm_group_by_stage_waso, reverse = TRUE)
+
+ci_between_waso <- confint(between_contr_waso, adjust = "none")
+print(ci_between_waso)
+
+ci_within_waso <- confint(within_contr_waso, adjust = "none")
+print(ci_within_waso)
+
+sleep_wide3 <- data3 %>%
+  select(Participant, Group, Stage, WASO) %>%   
+  pivot_wider(names_from = Stage, values_from = WASO)
+
+waso_md_sd <- sleep_wide3 %>%
+  group_by(Group) %>%
+  summarise(
+    n_SI_BL  = sum(!is.na(SI) & !is.na(BL)),
+    md_SI_BL = mean(SI - BL, na.rm = TRUE),
+    sd_SI_BL = sd(SI - BL, na.rm = TRUE),
+
+    n_RS_BL  = sum(!is.na(RS) & !is.na(BL)),
+    md_RS_BL = mean(RS - BL, na.rm = TRUE),
+    sd_RS_BL = sd(RS - BL, na.rm = TRUE),
+
+    n_SI_RS  = sum(!is.na(SI) & !is.na(RS)),
+    md_SI_RS = mean(SI - RS, na.rm = TRUE),
+    sd_SI_RS = sd(SI - RS, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    `SI - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_BL, sd_SI_BL),
+    `RS - BL (MD ± SD)` = sprintf("%.2f ± %.2f", md_RS_BL, sd_RS_BL),
+    `SI - RS (MD ± SD)` = sprintf("%.2f ± %.2f", md_SI_RS, sd_SI_RS)
+  )
+
+print(waso_md_sd)
+
+```
+

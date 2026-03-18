@@ -1,0 +1,615 @@
+---
+title: "R Notebook"
+output: html_notebook
+editor_options: 
+  chunk_output_type: console
+---
+#load in of packages
+```{r}
+pacman::p_load("stringr","gplots","ggplot2","ComplexHeatmap", "limma", "edgeR", "tibble", "Homo.sapiens", "dplyr", "tidyr", "readr", "circlize", "RColorBrewer", "dendextend", "openxlsx","writexl","AnnotationDbi", "clusterProfiler", "org.Hs.eg.db", "tibble","statmod","ggbio", "Mfuzz", "ggupset", "enrichplot", "ComplexUpset", "UpSetR", "gridExtra", "gridtext", "enrichplot", "enrichR", "ggpubr","pracma", "ggh4x","eulerr", "marray", "ggplotify", "corrplot", "cowplot", "missMDA", "forcats", "biomaRt", "DESeq2", "ggpattern", "ssizeRNA", "Polychrome", "devtools", "EnsDb.Hsapiens.v86", "AnnotationHub", "ensembldb","GeneStructureTools","BiocFileCache", "BiocManager", "GO.db", "viridis", "ggridges", "memes", "scales", "ggtext", "htmltools", "drc", "export", "rstatix", "VennDiagram", "ReactomePA", "HGNChelper", "hgu133plus2.db", "ggbreak", "tidyverse", "pcaMethods", "imputeLCMD","vsn", "impute", "samr", "cosinor", "minpack.lm", "ggrepel", "arrow", "reshape2", "hexbin" ,"plotly", "rsvd", "DEP", "missForest", "mi4p")
+```
+
+#data read-in and filter contaminants (IGNORE THIS CHUNK FOR NOW)
+```{r}
+mitocarta <- read.xlsx("MitoCarta30.xlsx")
+
+# pivot data frame to obtain features x runs table (if using paraquet file)
+pivot <- function(df, file.header, id.header, quantity.header) {
+  df <- unique(df[,c(file.header, id.header, quantity.header)])
+  melted <- as.data.frame(melt(df, id.vars = c(file.header, id.header), measure.vars = c(quantity.header)))
+  melted$value[which(melted$value == 0)] <- NA
+  piv <- dcast(melted, as.formula(paste0(id.header,'~',file.header)), value.var = "value") 
+  rownames(piv) <- piv[[1]]
+  piv[,1] <- NULL
+  as.matrix(piv)
+}
+
+#if using paraquet file
+data <- read_parquet('report.parquet') 
+df <- data[data$Q.Value <= 0.01 & data$PG.Q.Value <= 0.05 & data$Lib.Q.Value <= 0.01 & data$Lib.PG.Q.Value <= 0.01,] # with MBR
+# df <- data[data$Q.Value <= 0.01 & data$PG.Q.Value <= 0.05 & data$Global.Q.Value <= 0.01 & data$Global.PG.Q.Value <= 0.01,] # without MBR
+
+pg <- pivot(df, 'Run', 'Protein.Group', 'PG.MaxLFQ')
+
+report <- as.data.frame(pg) %>% 
+  tibble::rownames_to_column("original_rowname")
+
+# Separate rows based on semicolon (when multiple protein IDs map)
+report <- report %>%
+  separate_rows(original_rowname, sep = ";")
+
+#Remove contaminants
+report <- report[!grepl("cRAP", report$original_rowname), ]
+
+report <- report %>% 
+  dplyr::select(-all_of(c(
+    "MATT_VU_MUSCLE_2025040415_8A",
+    "MATT_VU_MUSCLE_2025040419_10A",
+    "MATT_VU_MUSCLE_2025040420_10B",
+    "MATT_VU_MUSCLE_2025040421_11A"
+    )))
+
+#IF YOU WANT TO REMOVE 4A
+#report <- report %>% 
+#  dplyr::select(-all_of(c(
+#    "MATT_VU_MUSCLE_2025040407_4A"
+#    )))
+```
+
+#Use this one for now!
+```{r}
+pg <- read.xlsx("report.pg_matrix.xlsx")
+mitocarta <- read.xlsx("MitoCarta30.xlsx")
+
+report <- pg %>%
+  separate_rows(Genes, sep = ";")
+
+report <- report[, c(3, 5:74)]
+
+#removal of the outlier participant 19 day 14
+report <- report %>% 
+  dplyr::select(-all_of(c(
+    "O:\\Shaun\\Nick\\Nick_Sleep_Study_19_d14.raw")))
+
+print(head(report))
+```
+
+#Filtering for 70% valid values
+```{r}
+presabs <- as.matrix(report[,-1])
+presabs[presabs > 0] <- 1
+presabs[is.na(presabs)] <- 0
+
+Heatmap(
+  presabs, name = "Missing Values",
+  show_row_names = FALSE, 
+  show_row_dend = FALSE, 
+  use_raster = FALSE,
+  column_names_gp = gpar(fontsize = 8, fontface = "bold"), 
+  column_names_rot = 90,  # Rotate x-axis labels for better readability
+  column_names_centered = TRUE  # Center column names
+)
+
+#filter only for proteins with values in at least 70% of samples
+filtered_data <- report[!(rowMeans(is.na(report[ , -1])) > 0.20), ]
+
+presabs <- as.matrix(filtered_data[,-1])
+presabs[presabs > 0] <- 1
+presabs[is.na(presabs)] <- 0
+
+Heatmap(
+  presabs, name = "Missing Values",
+  show_row_names = FALSE, 
+  show_row_dend = FALSE, 
+  use_raster = FALSE,
+  column_names_gp = gpar(fontsize = 8, fontface = "bold"), 
+  column_names_rot = 90,
+  column_names_centered = TRUE
+)
+
+#Check filtering per sample
+missing_per_sample <- data.frame(
+  Sample = colnames(report),
+  Missing_Before = colSums(is.na(report)),
+  Missing_After = colSums(is.na(filtered_data))
+) %>% 
+  pivot_longer(cols = -Sample, names_to = "Stage", values_to = "Missing")
+
+ggplot(missing_per_sample, aes(x = Sample, y = Missing, fill = Stage)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme_minimal() +
+  labs(title = "Missing values in each sample before/after 70% filtering") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+#check MDS (any outliers post filtering?)
+samples <- colnames(filtered_data[,-1])
+parsed_info <- str_match(samples, "Study_(\\d+)_([dD]\\d+)")[, 2:3]
+
+mito_anno_samples <- data.frame(
+  samples = samples,
+  participantid = parsed_info[, 1],
+  time = parsed_info[, 2]
+)
+
+mito_anno_samples$sampleid <- paste0(mito_anno_samples$participantid, mito_anno_samples$time)
+
+inadequate_ids <- c("1", "5", "6", "10", "12", "18", "19", "20", "25", "27", "28")
+normal_ids <- c("2", "9", "15", "16", "17", "21", "22", "23", "24", "26","29","30", "31")
+
+mito_anno_samples$sleep <- ifelse(
+  mito_anno_samples$participantid %in% inadequate_ids,
+  "inadequate",
+  ifelse(
+    mito_anno_samples$participantid %in% normal_ids,
+    "normal",
+    NA))
+
+mds_data <- plotMDS(filtered_data[,-1], plot = TRUE)
+mds_data <- data.frame(x=mds_data$x,y=mds_data$y, mito_anno_samples)
+
+ggplot(mds_data, aes(x = x, y = y)) +
+  geom_point(
+    aes(
+      shape = sleep,
+      color = ifelse(time == "d3", "BL", as.character(time))
+    ),
+    size = 6
+  ) +
+  geom_text(
+    aes(label = participantid),
+    vjust = -1,
+    size = 3
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "BL"  = "black",
+      "d10" = "#FD724C",
+      "d14" = "#5D9542"
+    ),
+    breaks = c("BL", "d10", "d14"),
+    labels = c("BL", "D7", "RS")
+  ) +
+  scale_shape_manual(
+    values = c("inadequate" = 17, "normal" = 15),
+    labels = c("inadequate" = "Inadequate",
+               "normal" = "Normal")
+  ) +
+  labs(
+    x = "Dimension 1 (68%)",
+    y = "Dimension 2 (23%)",
+    color = "Time point",
+    shape = "Sleep condition"
+  ) +
+  theme_classic() +
+  guides(
+    shape = guide_legend(
+      override.aes = list(
+        shape = c(24, 22),
+        fill  = "white",
+        color = "black",
+        size  = 4,
+        stroke = 1
+      )
+    )
+  )
+  
+```
+
+#normalisation with VSN and imputation with quantile regression (QRILC)
+```{r} 
+mito_long_lfq_data <- filtered_data %>% gather("sample","intensity", -Genes)
+
+#mito_biorep_names <- mito_long_lfq_data$sample
+
+#mito_biorep_names <- str_match(mito_biorep_names, "_(\\d+[AB])")[,2]
+
+#mito_long_lfq_data$sample <- mito_biorep_names
+
+mito_long_lfq_data <- mito_long_lfq_data %>%
+  distinct(Genes, sample, intensity, .keep_all = TRUE)
+
+# Spread the 'sample' column and keep other columns intact
+desired_order <- unique(mito_long_lfq_data$sample)
+
+mito_bioav_wide_lfq_data <- mito_long_lfq_data %>%
+  spread(key = sample, value = intensity) %>%
+  dplyr::select(Genes, all_of(desired_order))
+
+mito_expr_data_raw <- mito_bioav_wide_lfq_data %>% dplyr::select((2:ncol(mito_bioav_wide_lfq_data)))
+mito_expr_data_raw[is.na(mito_expr_data_raw)] <- NA
+mito_expr_data_raw <- as.matrix(mito_expr_data_raw)
+
+meanSdPlot(mito_expr_data_raw)
+
+#VSN normalisation
+norm_data <- normalizeVSN(mito_expr_data_raw)
+
+meanSdPlot(norm_data)
+
+#QRILC imputation
+set.seed(123) #by setting a seed you ensure the same output from the function every time!
+imputed_data <- impute.QRILC(norm_data)
+imputed_data <- imputed_data[[1]]
+
+rownames(imputed_data) <- mito_bioav_wide_lfq_data$Genes
+
+#CHECK POST IMPUTATION/NORMALISATION
+mds_data <- plotMDS(imputed_data, plot = TRUE)
+mds_data <- data.frame(x=mds_data$x,y=mds_data$y, mito_anno_samples)
+
+
+mds_data <- mds_data %>%
+  dplyr::mutate(
+    ColorKey = dplyr::case_when(
+      time == "d3"  ~ "BL",
+      time == "d14" ~ "d14",
+      time == "d10" & sleep == "normal"    ~ "d10_normal",
+      time == "d10" & sleep == "inadequate" ~ "d10_inadequate",
+      TRUE ~ as.character(time)
+    )
+  )
+
+
+ggplot(mds_data, aes(x = x, y = y)) +
+  geom_point(
+    aes(
+      shape = sleep,
+      color = ColorKey
+    ),
+    size = 4,
+    alpha = 0.6
+  ) +
+   scale_color_manual(
+    values = c(
+      "BL"            = "black",
+      "d10_normal"    = "#5D9542",  
+      "d10_inadequate"= "#F2B342", 
+      "d14"           = "#9ACEFC"   
+    ),
+    breaks = c("BL", "d10_normal", "d10_inadequate", "d14"),
+    labels = c("BL", "D7 (NS)", "D7 (SR)", "RS")
+  ) +
+  scale_shape_manual(
+    values = c("inadequate" = 17, "normal" = 15),
+    labels = c("inadequate" = "SR",
+               "normal" = "NS")
+  ) +
+  labs(
+    x = "Dimension 1 (15%)",
+    y = "Dimension 2 (8%)",
+    color = "Time point",
+    shape = "Sleep condition",
+    title = "MDS plot"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 16),
+    axis.title = element_text(size = 12),
+    axis.text = element_text(size = 12)
+  ) +
+  guides(
+    shape = guide_legend(
+      override.aes = list(
+        shape = c(24, 22),
+        fill  = "white",
+        color = "black"
+      )
+    )
+  )
+
+export::graph2doc(file="MDS.docx", width=5,height=3)
+
+mito_expr_data <- imputed_data
+mito_expr_data <- mito_expr_data[
+  !is.na(rownames(mito_expr_data)) & rownames(mito_expr_data) != "",
+]
+```
+
+#Differential expression analysis (time * sleep)
+```{r}
+timesleep <- factor(paste(mito_anno_samples$time, mito_anno_samples$sleep, sep="."))
+
+design_mito <- model.matrix(~0 + timesleep, mito_anno_samples)
+colnames(design_mito) <- make.names(colnames(design_mito))
+colnames(design_mito) <- gsub("time","", colnames(design_mito))
+colnames(design_mito) <-  gsub("sleep","", colnames(design_mito))
+
+contr.matrix_muscle <- makeContrasts(
+    "d10vsd3 (normal)" = d10.normal-d3.normal,
+    "d14vsd3 (normal)" = d14.normal-d3.normal,
+    "d10vsd3 (inadequate)" = d10.inadequate-d3.inadequate,
+    "d14vsd3 (inadequate)" = d14.inadequate-d3.inadequate,
+    levels = design_mito
+  )
+
+corfit <- duplicateCorrelation(mito_expr_data, design_mito, block = mito_anno_samples$participantid)
+
+mito_fit <- lmFit(mito_expr_data, design_mito, block = mito_anno_samples$participantid, correlation = corfit$consensus)
+
+cfit <- contrasts.fit(mito_fit, contrasts = contr.matrix_muscle)
+
+mito_efit_separate <- eBayes(cfit)
+
+#adjusted for FDR (Benjamini-Hochberg)
+summary(decideTests(mito_efit_separate, adjust.method = "BH"))
+
+#without adjusting for FDR (just using p-value)
+summary(decideTests(mito_efit_separate, adjust.method = "none", p.value = 0.05))
+
+#To pull out results across all contrasts (but it doesn't give you the p values for each)
+resultsseparate <- topTable(mito_efit_separate, n=Inf, adjust.method = "BH")
+
+#mapping ids
+mart <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+
+external_names <- getBM(attributes = c("ensembl_gene_id", "external_gene_name", "uniprotswissprot"),
+                     filters = "external_gene_name",
+                     values = pg$Genes,
+                     mart = mart)
+```
+
+#Volcano plots
+```{r}
+make_volcano_plot <- function(mito_efit_separate, coef, plot_title) {
+
+  result <- topTable(
+    mito_efit_separate,
+    coef = coef,
+    n = Inf,
+    adjust.method = "BH"
+  )
+
+  result$external_gene_name <- rownames(result)
+
+  result <- merge(
+    result,
+    external_names[, c("uniprotswissprot", "external_gene_name")],
+    by = "external_gene_name"
+  )
+  
+  result <- result %>% distinct(external_gene_name, .keep_all = TRUE)
+
+  result <- result %>%
+    mutate(
+      threshold = case_when(
+        adj.P.Val < 0.05 & logFC > 0 ~ "Up",
+        adj.P.Val < 0.05 & logFC < 0 ~ "Down",
+        TRUE ~ "Not significant"
+      ),
+      Mito = ifelse(external_gene_name %in% mitocarta$Symbol, "Yes", "No")
+    ) %>%
+    dplyr::select(external_gene_name, logFC, adj.P.Val, threshold, Mito) %>%
+    mutate(neglog10_adjP = -log10(pmax(adj.P.Val, .Machine$double.xmin)))
+
+  colnames(result) <- c("Symbol", "Log2FC", "Adj.P.Val", "threshold", "Mito", "log10adj")
+
+  result$threshold <- factor(result$threshold, levels = c("Up", "Down", "Not significant"))
+  result$Mito <- factor(result$Mito, levels = c("Yes", "No"))
+
+  y_max <- max(result$log10adj, na.rm = TRUE)
+  y_lim <- c(0, max(3, ceiling(y_max)))
+
+  ggplot(result, aes(x = Log2FC, y = log10adj)) +
+    geom_point(
+      aes(
+        fill = threshold,
+        color = Mito
+      ),
+      shape = 21,
+      size = 2.5,
+      stroke = 0.8
+    ) +
+    scale_fill_manual(
+      values = c(
+        "Not significant" = "grey75",
+        "Up"      = "#B2182B",
+        "Down"    = "#2166AC"
+      )
+    ) +
+    scale_color_manual(
+      values = c("Yes" = "black", "No" = "transparent"),
+      guide = "none"
+    ) +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black") +
+    coord_cartesian(xlim = c(-3, 3), ylim = y_lim) +
+    scale_x_continuous(breaks = c(-3, -2, -1, 0, 1, 2, 3)) +
+    geom_text_repel(
+      data = subset(result, threshold %in% c("Up", "Down")),
+      aes(label = Symbol),
+      size = 2.5,
+      nudge_y = 0.1,
+      segment.size = 0,
+      box.padding = 0.25,
+      max.overlaps = Inf
+    ) +
+    theme_classic(base_size = 12) +
+    labs(
+      title = plot_title,
+      subtitle = "Mitochondrial proteins are highlighted with a black outline (MitoCarta3.0)",
+      x = expression(Log[2]~"fold change"),
+      y = expression(-Log[10]~"adjusted p-value")
+    ) +
+    theme(
+      legend.position = "none",
+      legend.title = element_blank(),
+      plot.title = element_text(face = "bold"),
+      plot.subtitle = element_text(size = 8),
+      axis.title = element_text(face = "bold")
+    ) +
+    guides(
+    fill = guide_legend(
+      override.aes = list(
+        color = "transparent"
+      )
+    )
+  )
+
+}
+
+make_volcano_plot(mito_efit_separate, 1, "D7 vs BL (Normal sleep)")
+export::graph2doc(file="D7 vs BL (Normal sleep).docx", width=5.5,height=3)
+
+make_volcano_plot(mito_efit_separate, 2, "RS vs BL (Normal sleep)")
+export::graph2doc(file="RS vs BL (Normal).docx", width=5.5,height=3)
+
+make_volcano_plot(mito_efit_separate, 3, "D7 vs BL (Sleep restriction)")
+export::graph2doc(file="D7 vs BL (Sleep restriction).docx", width=5.5,height=3)
+
+make_volcano_plot(mito_efit_separate, 4, "RS vs BL (Sleep restriction)")
+export::graph2doc(file="RS vs BL (Sleep restriction).docx", width=5.5,height=3)
+```
+
+#To look at the expression of individual proteins (with each participant shown)
+```{r}
+singleprotein <- function(gene_symbol, limit1, limit2, limit3, pvalshift) {
+
+  genedata <- mito_expr_data[rownames(mito_expr_data) == gene_symbol, , drop = FALSE]
+  if (nrow(genedata) == 0) stop("Gene/protein not found in mito_expr_data: ", gene_symbol)
+
+  expression_df <- as.data.frame(t(genedata))
+  colnames(expression_df) <- "expr"
+
+  expression_df <- expression_df %>%
+    rownames_to_column("samples") %>%
+    extract(
+      samples,
+      into  = c("participantid", "time"),
+      regex = "Study_(\\d+)_([dD]\\d+)",
+      remove = FALSE
+    ) %>%
+    mutate(
+      participantid = as.character(participantid),
+      time = tolower(time),
+      expr = as.numeric(expr)
+    )
+
+  baseline_df <- expression_df %>%
+    filter(time == "d3") %>%
+    group_by(participantid) %>%
+    summarise(baseline_bl = mean(expr, na.rm = TRUE), .groups = "drop")
+
+  expression_df <- expression_df %>%
+    left_join(baseline_df, by = "participantid") %>%
+    filter(!is.na(baseline_bl)) %>%
+    mutate(log2FC_rel_bl = expr - baseline_bl)
+
+  anno_df <- mito_anno_samples %>%
+    transmute(
+      participantid = as.character(participantid),
+      time = tolower(as.character(time)),
+      sleep = as.character(sleep)
+    )
+
+  expression_df <- expression_df %>%
+    left_join(anno_df, by = c("participantid", "time")) %>%
+    filter(!is.na(sleep)) %>%
+    distinct()
+
+  expression_df <- expression_df %>%
+    mutate(
+      time = factor(time,
+                    levels = c("d3", "d10", "d14"),
+                    labels = c("BL", "D7", "RS")),
+      sleep = factor(sleep,
+                     levels = c("normal", "inadequate"),
+                     labels = c("Normal sleep", "Sleep restriction"))
+    )
+
+  expression_df <- expression_df %>% dplyr::filter(time != "BL")
+  
+  summary_df <- expression_df %>%
+    group_by(time, sleep) %>%
+    summarise(
+      n = sum(!is.na(log2FC_rel_bl)),
+      mean_log2FC = mean(log2FC_rel_bl, na.rm = TRUE),
+      sd_log2FC  = sd(log2FC_rel_bl,  na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      err_ymin = ifelse(mean_log2FC > 0, mean_log2FC, mean_log2FC - sd_log2FC),
+      err_ymax = ifelse(mean_log2FC > 0, mean_log2FC + sd_log2FC, mean_log2FC)
+    )
+  
+ expression_df <- expression_df %>%
+  mutate(dot_fill = dplyr::case_when(
+    time == "D7" & sleep == "Normal sleep"      ~ "d10_normal",
+    time == "D7" & sleep == "Sleep restriction" ~ "d10_inadequate",
+    time == "RS"                                ~ "d14",
+    TRUE ~ NA_character_
+  ))
+ 
+
+  sleep_star_df <- expression_df %>%
+    filter(sleep == "Sleep restriction", dot_fill == "d10_inadequate") %>%
+    summarise(
+      sig_ypos = ifelse(
+        mean(log2FC_rel_bl, na.rm = TRUE) > 0,
+        max(log2FC_rel_bl, na.rm = TRUE) + pvalshift,
+        min(log2FC_rel_bl, na.rm = TRUE) - pvalshift
+      ),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      sig_label = "*",
+      time = "D7",
+      sleep = "Sleep restriction"
+    )
+
+  p <- ggplot(summary_df, aes(x = time, y = mean_log2FC)) +
+    geom_errorbar(
+      aes(ymin = err_ymin, ymax = err_ymax),
+      width = 0.15,
+      linewidth = 0.5,
+      show.legend = FALSE
+    ) +
+    geom_col(aes(y = mean_log2FC), colour = "black", fill = "transparent", linewidth = 0.5, position = position_dodge(width = 0.5), alpha = 0.6, show.legend = FALSE) +
+    geom_hline(yintercept = 0, linewidth = 0.5) +
+    geom_point(
+      data = expression_df,
+      aes(x = time, y = log2FC_rel_bl, fill = dot_fill),
+      inherit.aes = FALSE,
+      shape = 21,  colour = "black",
+      size = 2, alpha = 0.6,
+      position = position_jitter(width = 0.15, height = 0),
+      show.legend = FALSE
+    ) +
+    labs(
+      title = gene_symbol,
+      x = NULL,
+      y = expression(Log[2]~"FC (relative to BL)")
+    ) +
+    scale_y_continuous(limits = c(limit1, limit2), breaks = seq(limit1, limit2, by = limit3)) +
+    scale_fill_manual(                               
+    values = c(
+      "d10_normal"     = "#5D9542",
+      "d10_inadequate" = "#F2B342",
+      "d14"            = "#9ACEFC"
+    ) ) +
+    facet_wrap(~sleep, ncol = 2) +
+    theme_bw() +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      axis.title.y = element_text(face = "bold", size = 10),
+      legend.title = element_blank(),
+      strip.background = element_rect(fill = "white")) +
+     geom_text(
+      data = sleep_star_df,
+      aes(x = time, y = sig_ypos, label = sig_label),
+      inherit.aes = FALSE,
+      size = 6,
+      colour = "black"
+    )
+
+  return(p)
+}
+
+singleprotein("ISCA2", -5, 1, 1, 0.8)
+export::graph2doc(file="ISCA2.docx", width=2.5,height=2)
+
+singleprotein("FDX1", -7, 4, 2, 1.4)
+export::graph2doc(file="FDX1.docx", width=2.5,height=2)
+
+singleprotein("AKAP1", -4, 1, 1, 0.6)
+export::graph2doc(file="AKAP1.docx", width=2.5,height=2)
+```

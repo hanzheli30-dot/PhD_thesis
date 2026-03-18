@@ -1,0 +1,1481 @@
+---
+title: "cgm 2"
+output: html_document
+date: "2025-07-02"
+editor_options: 
+  chunk_output_type: console
+---
+Figure for each day
+```{r setup, include=FALSE}
+library(dplyr)
+library(tidyr)
+library(DescTools)
+library(openxlsx)
+library(ggplot2)
+library(dplyr)
+library(afex)
+library(emmeans)
+library(nlme)
+library(lubridate)
+## ===========================
+## Read
+## ===========================
+data <- read.xlsx("CGM.xlsx")
+
+data$Stage <- factor(data$Stage, levels = c("BL", "SI", "RS"))
+
+
+data <- data %>%
+  mutate(
+  
+    datetime = as.POSIXct((as.numeric(Date) + as.numeric(Time)) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    datetime_shifted = datetime - hours(7),         
+    shifted_day = as.Date(datetime_shifted),        
+    time_minutes = as.numeric(difftime(
+      datetime_shifted, floor_date(datetime_shifted, unit = "day"), units = "mins"
+    ))
+  ) %>%
+  arrange(Participant, datetime)
+
+
+data <- data %>%
+  group_by(Participant) %>%
+  mutate(Day07 = paste("Day", dense_rank(shifted_day))) %>%
+  ungroup()
+
+
+data$Day07 <- factor(data$Day07, levels = paste("Day", 1:13))
+
+
+daily_counts <- data %>%
+  filter(!is.na(Glucose), !is.na(Day07)) %>%
+  mutate(bin5 = floor_date(datetime_shifted, "5 mins")) %>%
+  group_by(Participant, Day07) %>%
+  summarise(n_readings = n_distinct(bin5), .groups = "drop")
+
+threshold <- 0.7 * 288  # 24h -> 288 five-minute bins
+
+qualified_days <- daily_counts %>%
+  filter(
+    n_readings >= threshold |  
+    Day07 == "Day 13"          
+  ) %>%
+  select(Participant, Day07)
+## ✅ Add this
+filtered_data <- data %>%
+  inner_join(qualified_days, by = c("Participant", "Day07"))
+
+mean_glucose_by_subject <- filtered_data %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    Mean_Glucose = mean(Glucose, na.rm = TRUE),
+    CV = 100 * sd(Glucose, na.rm = TRUE) / mean(Glucose, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+key_days <- paste("Day", 2:13)
+analysis_data <- mean_glucose_by_subject %>%
+  filter(Day07 %in% key_days)
+
+
+
+
+selected_days <- filtered_data %>%
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  arrange(Participant, datetime_shifted)
+
+mean_glucose_5min_intervals <- selected_days %>%
+  mutate(bin_start = floor_date(datetime_shifted, unit = "5 mins")) %>%
+  group_by(Participant, Group, Day07, bin_start) %>%
+  summarise(Mean_Glucose = mean(Glucose, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Time_minutes = as.numeric(difftime(
+      bin_start, floor_date(bin_start, unit = "day"), units = "mins"
+    )),
+    Interval_Index = Time_minutes/5 + 1L,
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60)
+  )
+
+
+mean_glucose_summary_5min <- mean_glucose_5min_intervals %>%
+  group_by(Group, Day07, Time_minutes) %>%
+  summarise(
+    Group_Mean_Glucose = mean(Mean_Glucose, na.rm = TRUE),
+    SE = sd(Mean_Glucose, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  complete(
+    Time_minutes = seq(0, 1435, by = 5),   # 0..23:55
+    nesting(Day07, Group),
+    fill = list(Group_Mean_Glucose = NA_real_, SE = NA_real_)
+  ) %>%
+  mutate(
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+
+label_clock <- function(x){
+  real_min <- (x + 7*60) %% 1440
+  sprintf("%02d:%02d", real_min %/% 60, real_min %% 60)
+}
+breaks_full <- seq(0, 1440, by = 120)    
+
+
+for (the_day in paste("Day", 2:13)) {
+  plot_data <- subset(mean_glucose_summary_5min,
+                      Day07 == the_day & Time_minutes >= 0 & Time_minutes <= 1435)
+
+  print(
+    ggplot(plot_data,
+           aes(x = Time_minutes, y = Group_Mean_Glucose,
+               group = Group, color = Group, fill = Group)) +
+      geom_ribbon(aes(ymin = Group_Mean_Glucose - SE,
+                      ymax = Group_Mean_Glucose + SE),
+                  alpha = 0.22, colour = NA) +
+      geom_line(size = 1.2, na.rm = TRUE) +
+      scale_color_manual(values = c("NS" = "#5d9542", "IS" = "#f2b342")) +
+      scale_fill_manual(values  = c("NS" = "#5d9542", "IS" = "#f2b342")) +
+      scale_x_continuous(breaks = breaks_full,
+                         labels = label_clock(breaks_full),
+                         limits = c(0, 1435)) +
+      labs(
+        title = paste0("Mean Glucose (5-min Intervals, 07:00–07:00) - ", the_day),
+        x = "Time of Day (aligned to 07:00 start)",
+        y = "Mean Glucose (mmol/L)",
+        color = "Group", fill = "Group"
+      ) +
+      theme_classic(base_size = 16) +
+      theme(
+        plot.title   = element_text(size = 18, face = "bold", hjust = 0.5),
+        axis.title   = element_text(size = 15, face = "bold"),
+        axis.text.x  = element_text(size = 12, face = "bold", angle = 30, hjust = 1),
+        axis.text.y  = element_text(size = 12, face = "bold"),
+        axis.line    = element_line(size = 0.8, colour = "black"),
+        axis.ticks   = element_line(size = 0.7, colour = "black"),
+      panel.grid   = element_blank(),
+        legend.position = "none",
+        plot.margin  = margin(t = 5, r = 20, b = 5, l = 5)
+      )
+  )
+} 
+
+```
+
+
+
+
+
+
+
+TAUC
+```{r }
+auc_results <- mean_glucose_5min_intervals %>%
+  arrange(Participant, Group, Day07, Time_minutes) %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    {
+      df <- dplyr::cur_data_all() %>%
+        filter(!is.na(Time_minutes), !is.na(Mean_Glucose)) %>%
+        distinct(Time_minutes, .keep_all = TRUE) %>%
+        arrange(Time_minutes)
+
+      coverage_bins <- nrow(df)
+      coverage_min  <- coverage_bins * 5   
+
+      auc_raw <- if (coverage_bins >= 2) {
+        DescTools::AUC(
+          x = df$Time_minutes,
+          y = df$Mean_Glucose,
+          method = "trapezoid"
+        )
+      } else NA_real_
+
+      mbg_obs <- if (!is.na(auc_raw) && coverage_min > 0) {
+        auc_raw / coverage_min
+      } else NA_real_
+
+      total_auc_24h <- if (!is.na(mbg_obs)) {
+        mbg_obs * 1440
+      } else NA_real_
+
+      tibble(
+        AUC_raw_obs   = auc_raw,
+        Coverage_min  = coverage_min,
+        Coverage_frac = coverage_min / 1440,
+        MBG_obs       = mbg_obs,
+        TotalAUC_24h  = total_auc_24h
+      )
+    },
+    .groups = "drop_last"
+  ) %>%
+  ungroup() %>%
+
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS", "IS"))
+  )
+
+
+auc_results <- auc_results %>%
+  mutate(TotalAUC_24h = ifelse(Coverage_frac >= 0.70, TotalAUC_24h, NA_real_))
+
+
+group_auc <- auc_results %>%
+  filter(!is.na(TotalAUC_24h)) %>%
+  group_by(Group, Day07) %>%
+  summarise(
+    Mean_AUC = mean(TotalAUC_24h, na.rm = TRUE),
+    SD_AUC   = sd(TotalAUC_24h,   na.rm = TRUE),
+    N        = n(),
+    SE_AUC   = SD_AUC / sqrt(N),
+    .groups  = "drop"
+  )
+
+print(group_auc)
+
+
+
+auc_day <- auc_results %>%
+  filter(!is.na(TotalAUC_24h))
+
+model_auc_day <- lmer(
+  TotalAUC_24h ~ Group * Day07 + (1 | Participant),
+  data = auc_day,
+  REML = TRUE
+)
+
+summary(model_auc_day)
+
+
+emm_group_by_day <- emmeans(model_auc_day, ~ Group | Day07)
+
+between_contr <- contrast(emm_group_by_day, method = "revpairwise")  
+
+between_tbl <- summary(
+  between_contr,
+  adjust = "holm",          # p-value adjustment
+  infer  = c(TRUE, TRUE)
+)
+
+between_ci <- confint(
+  between_contr,
+  adjust = "none"           
+)
+
+print(between_tbl)
+print(between_ci)
+
+
+
+emm_day_by_group <- emmeans(model_auc_day, ~ Day07 | Group)
+
+within_contr <- contrast(
+  emm_day_by_group,
+  method = "trt.vs.ctrl",
+  ref = "Day 2"
+)
+
+within_tbl <- summary(
+  within_contr,
+  adjust = "holm",          # p-value adjustment
+  infer  = c(TRUE, TRUE)
+)
+
+within_ci <- confint(
+  within_contr,
+  adjust = "none"           
+)
+
+print(within_tbl)
+print(within_ci)
+
+```
+
+Mean glucose
+```{r }
+mbg_results <- mean_glucose_5min_intervals %>%
+  arrange(Participant, Group, Day07, Time_minutes) %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    {
+      df <- dplyr::cur_data_all() %>%
+        dplyr::filter(!is.na(Time_minutes), !is.na(Mean_Glucose)) %>%
+        dplyr::distinct(Time_minutes, .keep_all = TRUE) %>%   
+        dplyr::arrange(Time_minutes)
+
+      coverage_bins <- nrow(df)           
+      coverage_min  <- coverage_bins * 5  
+
+    
+      mbg_obs <- if (coverage_bins >= 1) {
+        mean(df$Mean_Glucose, na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+
+      tibble::tibble(
+        Coverage_min  = coverage_min,
+        Coverage_frac = coverage_min / 1440,  
+        MBG_obs       = mbg_obs,
+        MBG_24h       = mbg_obs               
+      )
+    },
+    .groups = "drop_last"
+  ) %>%
+  ungroup() %>%
+
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  ) %>%
+
+  mutate(
+    MBG_24h = ifelse(Coverage_frac >= 0.70, MBG_24h, NA_real_)
+  )
+
+
+print(head(mbg_results))
+
+
+group_mbg <- mbg_results %>%
+  filter(!is.na(MBG_24h)) %>%           
+  group_by(Group, Day07) %>%
+  summarise(
+    N        = n(),
+    Mean_MBG = mean(MBG_24h, na.rm = TRUE),
+    SD_MBG   = sd(MBG_24h,   na.rm = TRUE),
+    SE_MBG   = SD_MBG / sqrt(pmax(N, 1)),
+    CI_low   = ifelse(N > 1,
+                      Mean_MBG - qt(0.975, df = N - 1) * SE_MBG,
+                      NA_real_),
+    CI_high  = ifelse(N > 1,
+                      Mean_MBG + qt(0.975, df = N - 1) * SE_MBG,
+                      NA_real_),
+    .groups  = "drop"
+  )
+
+print(group_mbg)
+
+mbg_df <- mbg_df %>%
+  mutate(
+    Participant = factor(Participant),
+    Group = factor(Group, levels = c("NS","IS")),
+    Day07 = factor(Day07, levels = paste("Day", 2:13))   
+)
+
+mbg_df <- mbg_results %>%
+  filter(!is.na(MBG_24h))  
+
+model_mbg <- lmer(
+  MBG_24h ~ Group * Day07 + (1 | Participant),
+  data = mbg_df,
+  REML = TRUE
+)
+
+summary(model_mbg)
+
+
+
+
+between_groups_mbg <- summary(
+  pairs(emm_group_by_day_mbg, reverse = TRUE),   
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(between_groups_mbg)
+
+
+emm_day_by_group_mbg <- emmeans::emmeans(model_mbg_lme, ~ Day07 | Group)
+
+ref_day <- "Day 2"
+
+within_group_mbg <- summary(
+  contrast(emm_day_by_group_mbg,
+           method = "trt.vs.ctrl",
+           ref    = ref_day),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(within_group_mbg)
+
+cis_between_group <- confint(
+  pairs(emm_group_by_day_mbg),
+  adjust = "none"
+)
+print(cis_between_group)
+
+cis_within_group <- confint(
+  contrast(emm_day_by_group_mbg,
+           method = "trt.vs.ctrl",
+           ref    = ref_day),
+  adjust = "none"
+)
+print(cis_within_group)
+
+
+mbg_wide <- mbg_df %>%
+  select(Participant, Group, Day07, MBG_24h) %>%
+  pivot_wider(names_from = Day07, values_from = MBG_24h)
+
+ref_day <- "Day 2"
+day_levels <- levels(mbg_df$Day07)
+comp_days <- setdiff(day_levels, ref_day)
+
+
+mbg_md_sd_within_long <- mbg_wide %>%
+  pivot_longer(cols = all_of(comp_days), names_to = "Day", values_to = "MBG_day") %>%
+  mutate(diff = MBG_day - .data[[ref_day]]) %>%
+  group_by(Group, Day) %>%
+  summarise(
+    n = sum(!is.na(diff)),
+    md = mean(diff, na.rm = TRUE),
+    sd = sd(diff, na.rm = TRUE),
+    `MD ± SD` = sprintf("%.2f ± %.2f", md, sd),
+    .groups = "drop"
+  )
+
+print(mbg_md_sd_within_long)
+
+
+```
+
+Mage
+```{r }
+
+data <- data %>%
+  mutate(
+    datetime = as.POSIXct((as.numeric(Date) + as.numeric(Time)) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    datetime_shifted = datetime - hours(7),   
+    shifted_day      = as.Date(datetime_shifted),
+    gl               = as.numeric(Glucose)
+  ) %>%
+  group_by(Participant) %>%
+  mutate(Day07 = paste("Day", dense_rank(shifted_day))) %>%
+  ungroup() %>%
+  mutate(Day07 = factor(Day07, levels = paste("Day", 1:14)))
+
+
+threshold_frac <- 0.70 
+
+daily_counts <- data %>%
+  filter(!is.na(gl), !is.na(Day07)) %>%
+  mutate(bin5 = floor_date(datetime_shifted, "5 mins")) %>%
+  group_by(Participant, Day07) %>%
+  summarise(n_bins = n_distinct(bin5), .groups = "drop") %>%
+  mutate(Coverage_frac = n_bins / 288)
+
+
+qualified_days <- daily_counts %>%
+  filter(
+    Coverage_frac >= threshold_frac |
+      (Participant == "01YQ" & Day07 == "Day 2")
+  ) %>%
+  select(Participant, Day07)
+
+
+qualified_data <- data %>%
+  inner_join(qualified_days, by = c("Participant","Day07")) %>%
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+compute_mage <- function(glucose_vec) {
+  glucose_vec <- as.numeric(glucose_vec)
+  glucose_vec <- glucose_vec[is.finite(glucose_vec)]
+  if (length(glucose_vec) < 3) return(NA_real_)
+  SD_glucose <- stats::sd(glucose_vec, na.rm = TRUE)
+  if (!is.finite(SD_glucose)) return(NA_real_)
+  # turning points
+  tp_idx <- which(diff(sign(diff(glucose_vec))) != 0) + 1
+  if (length(tp_idx) < 2) return(NA_real_)
+  excursions <- abs(diff(glucose_vec[tp_idx]))
+  sel <- excursions > SD_glucose
+  if (!any(sel)) return(0)
+  mean(excursions[sel], na.rm = TRUE)
+}
+
+
+mage_results <- qualified_data %>%
+  arrange(Participant, Day07, datetime_shifted) %>%
+  group_by(Group, Participant, Day07) %>%
+  summarise(
+    MAGE = compute_mage(gl),
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(MAGE)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+
+mage_summary <- mage_results %>%
+  group_by(Group, Day07) %>%
+  summarise(
+    N         = dplyr::n(),
+    Mean_MAGE = mean(MAGE, na.rm = TRUE),
+    SD_MAGE   = sd(MAGE,   na.rm = TRUE),
+    SE_MAGE   = SD_MAGE / sqrt(pmax(N, 1)),
+    CI_low    = ifelse(N > 1, Mean_MAGE - qt(0.975, df = N-1) * SE_MAGE, NA_real_),
+    CI_high   = ifelse(N > 1, Mean_MAGE + qt(0.975, df = N-1) * SE_MAGE, NA_real_),
+    .groups   = "drop"
+  )
+
+print(mage_summary, n = 100)
+
+
+model_mage <- lmer(
+  MAGE ~ Day07 * Group + (1 | Participant),
+  data = mage_results,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+summary(model_mage)
+
+
+emm_mage_by_day <- emmeans::emmeans(model_mage, ~ Group | Day07)
+
+mage_between <- summary(
+  pairs(emm_mage_by_day),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(mage_between)
+
+
+emm_mage_day_by_group <- emmeans::emmeans(model_mage, ~ Day07 | Group)
+
+ref_day <- "Day 2"
+
+mage_within <- summary(
+  emmeans::contrast(emm_mage_day_by_group,
+                    method = "trt.vs.ctrl",
+                    ref    = ref_day),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(mage_within)
+
+ref_day <- "Day 2"
+
+
+mage_wide <- mage_results %>%
+  select(Participant, Group, Day07, MAGE) %>%
+  pivot_wider(names_from = Day07, values_from = MAGE)
+
+day_levels <- levels(mage_results$Day07)
+comp_days  <- setdiff(day_levels, ref_day)
+
+
+mage_md_sd_within <- mage_wide %>%
+  pivot_longer(cols = all_of(comp_days), names_to = "Day", values_to = "MAGE_day") %>%
+  mutate(diff = MAGE_day - .data[[ref_day]]) %>%
+  group_by(Group, Day) %>%
+  summarise(
+    n  = sum(!is.na(diff)),
+    md = mean(diff, na.rm = TRUE),
+    sd = sd(diff, na.rm = TRUE),
+    `MD ± SD` = sprintf("%.2f ± %.2f", md, sd),
+    .groups = "drop"
+  )
+
+print(mage_md_sd_within)
+```
+
+LAGE
+```{r }
+qualified_data <- qualified_data %>%
+  mutate(
+    Group = factor(Group, levels = c("NS","IS")),
+    Day07 = factor(Day07, levels = paste("Day", 2:13))
+  )
+
+
+
+lage_results <- qualified_data %>%
+  arrange(Participant, Day07, datetime_shifted) %>%
+  group_by(Group, Participant, Day07) %>%
+  summarise(
+    n_points = sum(is.finite(gl)),
+    LAGE = if (n_points >= 2)
+      max(gl, na.rm = TRUE) - min(gl, na.rm = TRUE)
+    else
+      NA_real_,
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(LAGE)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+
+
+lage_summary <- lage_results %>%
+  group_by(Group, Day07) %>%
+  summarise(
+    N         = dplyr::n(),
+    Mean_LAGE = mean(LAGE, na.rm = TRUE),
+    SD_LAGE   = sd(LAGE,   na.rm = TRUE),
+    SE_LAGE   = SD_LAGE / sqrt(pmax(N, 1)),
+    CI_low    = ifelse(N > 1,
+                       Mean_LAGE - qt(0.975, df = N-1) * SE_LAGE,
+                       NA_real_),
+    CI_high   = ifelse(N > 1,
+                       Mean_LAGE + qt(0.975, df = N-1) * SE_LAGE,
+                       NA_real_),
+    .groups   = "drop"
+  )
+
+print(lage_summary, n = 100)
+
+
+
+model_lage <- lmer(
+  LAGE ~ Day07 * Group + (1 | Participant),
+  data = lage_results,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+
+summary(model_lage)
+
+
+emm_lage_by_day <- emmeans::emmeans(model_lage, ~ Group | Day07)
+
+lage_between <- summary(
+  pairs(emm_lage_by_day),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(lage_between)
+
+
+emm_lage_day_by_group <- emmeans::emmeans(model_lage, ~ Day07 | Group)
+
+ref_day <- "Day 2"
+
+lage_within <- summary(
+  emmeans::contrast(emm_lage_day_by_group,
+                    method = "trt.vs.ctrl",
+                    ref    = ref_day),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(lage_within)
+
+ref_day <- "Day 2"
+
+
+lage_wide <- lage_results %>%
+  select(Participant, Group, Day07, LAGE) %>%
+  pivot_wider(names_from = Day07, values_from = LAGE)
+
+day_levels <- levels(lage_results$Day07)
+comp_days  <- setdiff(day_levels, ref_day)
+
+lage_md_sd_within <- lage_wide %>%
+  pivot_longer(cols = all_of(comp_days), names_to = "Day", values_to = "LAGE_day") %>%
+  mutate(diff = LAGE_day - .data[[ref_day]]) %>%
+  group_by(Group, Day) %>%
+  summarise(
+    n  = sum(!is.na(diff)),
+    md = mean(diff, na.rm = TRUE),
+    sd = sd(diff, na.rm = TRUE),
+    `MD ± SD` = sprintf("%.2f ± %.2f", md, sd),
+    .groups = "drop"
+  )
+
+print(lage_md_sd_within)
+
+```
+
+
+
+Breakfast
+```{r }
+library(pracma)
+breakfast_auc_results <- data %>%
+  mutate(
+    Date = as.numeric(Date),
+    Time = as.numeric(Time),
+    datetime = as.POSIXct((Date + Time) * 86400, origin = "1899-12-30", tz = "UTC"),
+    gl = as.numeric(Glucose)
+  ) %>%
+  filter(!is.na(gl), !is.na(datetime), Event == "Breakfast") %>%  
+  group_by(Participant, Group, Day) %>%
+  filter(n() >= 2) %>%  
+  arrange(datetime) %>%
+  summarise(
+    AUC_breakfast = trapz(as.numeric(difftime(datetime, first(datetime), units = "mins")), gl),
+    n_points = n(),
+    start_time = min(datetime),
+    end_time = max(datetime),
+    .groups = "drop"
+  )
+
+data %>%
+  filter(Event == "Breakfast") %>%
+  count(Participant, Day) %>%
+  arrange(n)
+
+group_breakfast_auc <- breakfast_auc_results %>%
+  group_by(Group, Day) %>%
+  summarise(
+    Mean_AUC = mean(AUC_breakfast, na.rm = TRUE),
+    SD_AUC = sd(AUC_breakfast, na.rm = TRUE),
+    n = n(),
+    SE_AUC = SD_AUC / sqrt(n),
+    .groups = "drop"
+  )
+
+group_breakfast_auc <- group_breakfast_auc %>%
+  group_by(Day) %>%
+  mutate(
+    max_flag = Mean_AUC == max(Mean_AUC),
+    min_flag = Mean_AUC == min(Mean_AUC)
+  ) %>%
+  ungroup()
+
+
+
+
+breakfast_auc_results <- breakfast_auc_results %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),
+    Day = factor(Day)
+  )
+
+model_breakfast <- lmer(
+  AUC_breakfast ~ Day * Group + (1 | Participant),
+  data = breakfast_auc_results,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+
+
+summary(lme_breakfast)
+
+
+emm_group_by_day <- emmeans(lme_breakfast, ~ Group | Day)
+group_diff_each_day <- summary(
+  pairs(emm_group_by_day),
+  adjust = "holm",           # ← Holm correction
+  infer  = c(TRUE, TRUE)     # ← include CIs & p-values
+)
+
+print(group_diff_each_day)
+
+
+emm_day_by_group <- emmeans(lme_breakfast, ~ Day | Group)
+
+ref_day <- "Day 2"
+ref_idx <- which(levels(breakfast_auc_results$Day) == ref_day)
+if (length(ref_idx) == 1) {
+  day_diff_each_group <- summary(
+    contrast(emm_day_by_group, method = "trt.vs.ctrl", ref = ref_idx),
+    adjust = "holm", infer = c(TRUE, TRUE)
+  )
+  print(day_diff_each_group)
+} else {
+  message("⚠️ Warning: Reference day not found in factor levels.")
+}
+```
+
+
+Lunch
+```{r }
+
+data <- data %>%
+  mutate(
+    Date = as.numeric(Date),
+    Time = as.numeric(Time),
+    datetime = as.POSIXct((Date + Time) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    gl = as.numeric(Glucose)
+  ) %>%
+  arrange(Participant, Group, Day, datetime)
+
+
+lunch_auc_results <- data %>%
+  filter(Event == "Lunch", !is.na(gl), !is.na(datetime)) %>%
+  group_by(Participant, Group, Day) %>%
+  filter(n() >= 2) %>%  
+  arrange(datetime) %>%
+  summarise(
+    AUC_lunch = trapz(
+      as.numeric(difftime(datetime, first(datetime), units = "mins")), gl
+    ),
+    n_points  = n(),
+    start_time = min(datetime),
+    end_time   = max(datetime),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),
+    Day   = factor(Day)
+  )
+
+
+group_lunch_auc <- lunch_auc_results %>%
+  group_by(Group, Day) %>%
+  summarise(
+    Mean_AUC = mean(AUC_lunch, na.rm = TRUE),
+    SD_AUC   = sd(AUC_lunch, na.rm = TRUE),
+    n        = n(),
+    SE_AUC   = SD_AUC / sqrt(n),
+    .groups  = "drop"
+  )
+print(group_lunch_auc)
+
+
+model_lunch <- lmer(
+  AUC_lunch ~ Day * Group + (1 | Participant),
+  data = lunch_auc_results,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+## =============================================
+## 5️⃣  Holm 事后比较
+## =============================================
+# (A) 各天组间比较（NS vs IS）
+emm_group_by_day_lunch <- emmeans(lme_lunch, ~ Group | Day)
+group_diff_lunch <- summary(
+  pairs(emm_group_by_day_lunch),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(group_diff_lunch)
+
+# (B) 各组内“各日 vs Day 2”
+emm_day_by_group_lunch <- emmeans(lme_lunch, ~ Day | Group)
+ref_day <- "Day 2"
+ref_idx <- which(levels(lunch_auc_results$Day) == ref_day)
+if (length(ref_idx) == 1) {
+  day_diff_lunch <- summary(
+    contrast(emm_day_by_group_lunch, method = "trt.vs.ctrl", ref = ref_idx),
+    adjust = "holm",
+    infer  = c(TRUE, TRUE)
+  )
+  print(day_diff_lunch)
+} else {
+  message("⚠️ Reference day 'Day 2' not found in factor levels of Day.")
+}
+```
+
+dinner
+```{r }
+
+trapz_base <- function(x, y) {
+
+  sum((head(y, -1) + tail(y, 1)) / 2 * diff(x), na.rm = TRUE)
+}
+
+
+data <- data %>%
+  mutate(
+    Date = as.numeric(Date),
+    Time = as.numeric(Time),
+    datetime = as.POSIXct((Date + Time) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    gl = as.numeric(Glucose)
+  ) %>%
+  arrange(Participant, Group, Day, datetime)
+
+
+dinner_auc_results <- data %>%
+  filter(Event == "Dinner", !is.na(gl), !is.na(datetime)) %>%
+  arrange(Participant, Group, Day, datetime) %>%
+  group_by(Participant, Group, Day) %>%
+  distinct(datetime, .keep_all = TRUE) %>%         
+  filter(n() >= 2) %>%                              
+  summarise(
+    AUC_dinner = trapz_base(
+      x = as.numeric(difftime(datetime, first(datetime), units = "mins")),
+      y = gl
+    ),
+    n_points  = n(),
+    start_time = min(datetime),
+    end_time   = max(datetime),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Group = factor(Group, levels = c("NS", "IS")),
+    Day   = factor(Day)
+  ) %>%
+  droplevels()
+
+
+group_dinner_auc <- dinner_auc_results %>%
+  group_by(Group, Day) %>%
+  summarise(
+    N        = n(),
+    Mean_AUC = mean(AUC_dinner, na.rm = TRUE),
+    SD_AUC   = sd(AUC_dinner,   na.rm = TRUE),
+    SE_AUC   = SD_AUC / sqrt(pmax(N, 1)),
+    tval     = ifelse(N > 1, qt(0.975, df = N - 1), NA_real_),
+    CI_low   = ifelse(N > 1, Mean_AUC - tval * SE_AUC, NA_real_),
+    CI_high  = ifelse(N > 1, Mean_AUC + tval * SE_AUC, NA_real_),
+    .groups  = "drop"
+  ) %>%
+  arrange(Day, Group)
+
+print(group_dinner_auc)
+
+
+
+model_dinner <- lmer(
+  AUC_dinner ~ Day * Group + (1 | Participant),
+  data = dinner_auc_results,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+summary(model_dinner)
+
+## =============================================
+## 5) Holm 事后比较
+## =============================================
+# (A) 各天内组间：NS vs IS
+emm_group_by_day_din <- emmeans(lme_dinner, ~ Group | Day)
+group_diff_dinner <- summary(
+  pairs(emm_group_by_day_din),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+print(group_diff_dinner)
+
+# (B) 各组内“各日 vs Day 2”
+emm_day_by_group_din <- emmeans(lme_dinner, ~ Day | Group)
+ref_day <- "Day 2"
+if (ref_day %in% levels(dinner_auc_results$Day)) {
+  day_diff_dinner <- summary(
+    contrast(emm_day_by_group_din, method = "trt.vs.ctrl",
+             ref = which(levels(dinner_auc_results$Day) == ref_day)),
+    adjust = "holm",
+    infer  = c(TRUE, TRUE)
+  )
+  print(day_diff_dinner)
+} else {
+  message("⚠️ Reference day 'Day 2' not in factor levels after filtering.")
+}
+```
+
+
+
+
+CV
+```{r }
+cv_results <- mean_glucose_5min_intervals %>%
+  arrange(Participant, Group, Day07, Time_minutes) %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    {
+      df <- dplyr::cur_data_all() %>%
+        filter(!is.na(Time_minutes), !is.na(Mean_Glucose)) %>%
+        distinct(Time_minutes, .keep_all = TRUE) %>%
+        arrange(Time_minutes)
+
+      coverage_bins <- nrow(df)
+      coverage_min  <- coverage_bins * 5      # 5 min 每 bin
+
+
+      day_mean <- if (coverage_bins >= 2) mean(df$Mean_Glucose, na.rm = TRUE) else NA_real_
+      day_sd   <- if (coverage_bins >= 2) sd(df$Mean_Glucose,   na.rm = TRUE) else NA_real_
+
+      cv_val <- if (!is.na(day_mean) && day_mean > 0)
+        100 * day_sd / day_mean
+      else NA_real_
+
+      tibble(
+        CV_24h        = cv_val,
+        Mean_glucose  = day_mean,
+        SD_glucose    = day_sd,
+        Coverage_min  = coverage_min,
+        Coverage_frac = coverage_min / 1440
+      )
+    },
+    .groups = "drop_last"
+  ) %>%
+  ungroup() %>%
+
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+
+
+cv_results <- cv_results %>%
+  mutate(CV_24h = ifelse(Coverage_frac >= 0.70, CV_24h, NA_real_))
+
+
+
+group_cv <- cv_results %>%
+  filter(!is.na(CV_24h)) %>%
+  group_by(Group, Day07) %>%
+  summarise(
+    Mean_CV = mean(CV_24h, na.rm = TRUE),
+    SD_CV   = sd(CV_24h,   na.rm = TRUE),
+    N       = n(),
+    SE_CV   = SD_CV / sqrt(N),
+    .groups = "drop"
+  )
+
+print(group_cv)
+
+
+
+cv_day <- cv_results %>% filter(!is.na(CV_24h))
+
+model_cv_day <- lmer(
+  CV_24h ~ Day07 * Group + (1 | Participant),
+  data = cv_day,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+summary(model_cv_day)
+
+
+emm_group_by_day <- emmeans(model_cv_day, ~ Group | Day07)
+
+between_groups_day <- summary(
+  pairs(emm_group_by_day),
+  adjust = "holm",
+  infer = c(TRUE, TRUE)
+)
+
+print(between_groups_day)
+
+## ---- 4.2 组内比较：Day 3–13 vs Day 2（各 Group 内）
+emm_day_by_group <- emmeans(model_cv_day, ~ Day07 | Group)
+
+within_group_day <- summary(
+  contrast(emm_day_by_group,
+           method = "trt.vs.ctrl",
+           ref = "Day 2"),
+  adjust = "holm",
+  infer = c(TRUE, TRUE)
+)
+
+print(within_group_day)
+```
+SDBG
+
+```{r }
+sdbg_results <- mean_glucose_5min_intervals %>%
+  arrange(Participant, Group, Day07, Time_minutes) %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    {
+      df <- dplyr::cur_data_all() %>%
+        dplyr::filter(!is.na(Time_minutes), !is.na(Mean_Glucose)) %>%
+        dplyr::distinct(Time_minutes, .keep_all = TRUE) %>%
+        dplyr::arrange(Time_minutes)
+
+      coverage_bins <- nrow(df)
+      coverage_min  <- coverage_bins * 5   # 5 min per bin
+
+  
+      sdbg_val <- if (coverage_bins >= 2) {
+        sd(df$Mean_Glucose, na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+
+      tibble::tibble(
+        SDBG          = sdbg_val,
+        Coverage_min  = coverage_min,
+        Coverage_frac = coverage_min / 1440
+      )
+    },
+    .groups = "drop_last"
+  ) %>%
+  ungroup() %>%
+ 
+  filter(Day07 %in% paste("Day", 2:13)) %>%
+  mutate(
+    Day07 = factor(Day07, levels = paste("Day", 2:13)),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+
+sdbg_results <- sdbg_results %>%
+  mutate(
+    SDBG = ifelse(Coverage_frac >= 0.70, SDBG, NA_real_)
+  )
+
+group_sdbg <- sdbg_results %>%
+  filter(!is.na(SDBG)) %>%
+  group_by(Group, Day07) %>%
+  summarise(
+    Mean_SDBG = mean(SDBG, na.rm = TRUE),
+    SD_SDBG   = sd(SDBG,   na.rm = TRUE),
+    N         = n(),
+    SE_SDBG   = SD_SDBG / sqrt(N),
+    .groups   = "drop"
+  )
+
+print(group_sdbg)
+
+sdbg_day <- sdbg_results %>%
+  filter(!is.na(SDBG))
+
+model_sdbg <- lmer(
+  SDBG ~ Day07 * Group + (1 | Participant),
+  data = sdbg_day,
+  REML = TRUE,
+  na.action = na.omit
+)
+
+summary(model_sdbg)
+
+
+emm_group_by_day_sdbg <- emmeans(model_sdbg_lme, ~ Group | Day07)
+
+between_groups_sdbg <- summary(
+  pairs(emm_group_by_day_sdbg),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(between_groups_sdbg)
+
+
+emm_day_by_group_sdbg <- emmeans(model_sdbg_lme, ~ Day07 | Group)
+
+within_group_sdbg <- summary(
+  contrast(emm_day_by_group_sdbg,
+           method = "trt.vs.ctrl",
+           ref    = "Day 2"),
+  adjust = "holm",
+  infer  = c(TRUE, TRUE)
+)
+
+print(within_group_sdbg)
+```
+
+#Interstitial glucose for AS and IS (averages for BL, AI, D7, and RS) (CGM)
+```{r}
+library(scales)
+data <- read.xlsx("CGM.xlsx")
+
+data$Stage <- factor(data$Stage, levels = c("BL", "SI", "RS"))
+
+data <- data %>%
+  mutate(
+    datetime = as.POSIXct((as.numeric(Date) + as.numeric(Time)) * 86400,
+                          origin = "1899-12-30", tz = "UTC"),
+    datetime_shifted = datetime - hours(7),
+    shifted_day = as.Date(datetime_shifted),
+    time_minutes = as.numeric(difftime(
+      datetime_shifted, floor_date(datetime_shifted, unit = "day"), units = "mins"
+    ))
+  ) %>%
+  arrange(Participant, datetime)
+
+data <- data %>%
+  group_by(Participant) %>%
+  mutate(Day07 = paste("Day", dense_rank(shifted_day))) %>%
+  ungroup()
+
+data$Day07 <- factor(data$Day07, levels = paste("Day", 1:13))
+
+daily_counts <- data %>%
+  dplyr::filter(!is.na(Glucose), !is.na(Day07)) %>%
+  mutate(bin5 = floor_date(datetime_shifted, "5 mins")) %>%
+  group_by(Participant, Day07) %>%
+  summarise(n_readings = n_distinct(bin5), .groups = "drop")
+
+threshold <- 0.7 * 288
+
+qualified_days <- daily_counts %>%
+  dplyr::filter(
+    n_readings >= threshold |
+    Day07 == "Day 13"
+  ) %>%
+  dplyr::select(Participant, Day07)
+filtered_data <- data %>%
+  inner_join(qualified_days, by = c("Participant", "Day07"))
+
+mean_glucose_by_subject <- filtered_data %>%
+  group_by(Participant, Group, Day07) %>%
+  summarise(
+    Mean_Glucose = mean(Glucose, na.rm = TRUE),
+    CV = 100 * sd(Glucose, na.rm = TRUE) / mean(Glucose, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+key_days <- paste("Day", 2:13)
+analysis_data <- mean_glucose_by_subject %>%
+  dplyr::filter(Day07 %in% key_days)
+
+selected_days <- filtered_data %>%
+  dplyr::filter(Day07 %in% paste("Day", 2:13)) %>%
+  arrange(Participant, datetime_shifted)
+
+mean_glucose_5min_intervals <- selected_days %>%
+  mutate(bin_start = floor_date(datetime_shifted, unit = "5 mins")) %>%
+  group_by(Participant, Group, Day07, bin_start) %>%
+  summarise(Mean_Glucose = mean(Glucose, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    Time_minutes = as.numeric(difftime(
+      bin_start, floor_date(bin_start, unit = "day"), units = "mins"
+    )),
+    Interval_Index = Time_minutes/5 + 1L,
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60)
+  )
+
+mean_glucose_summary_5min <- mean_glucose_5min_intervals %>%
+  group_by(Group, Day07, Time_minutes) %>%
+  summarise(
+    Group_Mean_Glucose = mean(Mean_Glucose, na.rm = TRUE),
+    SE = sd(Mean_Glucose, na.rm = TRUE) / sqrt(n()),
+    .groups = "drop"
+  ) %>%
+  complete(
+    Time_minutes = seq(0, 1440, by = 5),
+    nesting(Day07, Group),
+    fill = list(Group_Mean_Glucose = NA_real_, SE = NA_real_)
+  ) %>%
+  mutate(
+    Time_Label = sprintf("%02d:%02d", Time_minutes %/% 60, Time_minutes %% 60),
+    Group = factor(Group, levels = c("NS","IS"))
+  )
+
+make_plot <- function(grp, ttl){
+
+  dfp <- plot_df %>%
+    filter(Group == grp) %>%
+    arrange(Day07, Time_minutes) %>%
+    mutate(
+      StageKey = dplyr::case_when(
+        Day07 == "Day 2"  ~ "BL",
+        Day07 == "Day 13" ~ "RS",
+        Day07 == "Day 4"  ~ ifelse(grp == "NS", "AI_NS", "AI_IS"),
+        Day07 == "Day 9"  ~ ifelse(grp == "NS", "7D_NS", "7D_IS"),
+        TRUE ~ as.character(Day07)
+      )
+    )
+
+  ggplot(dfp, aes(x = Time_minutes, y = Group_Mean_Glucose,
+                  group = StageKey, color = StageKey, fill = StageKey)) +
+    geom_ribbon(aes(ymin = Group_Mean_Glucose - SE,
+                    ymax = Group_Mean_Glucose + SE),
+                colour = NA, alpha = 0.25, na.rm = TRUE) +
+    geom_line(linewidth = 1.3, na.rm = TRUE) +
+
+    
+    scale_color_manual(values = c(
+      "BL"    = "black",
+      "AI_NS" = "#94C47D",
+      "AI_IS" = "#E9C61D",
+      "7D_NS" = "#5D9542",
+      "7D_IS" = "#F2B342",
+      "RS"    = "#9ACEFC"
+    ),
+    breaks = c("BL","AI_NS","AI_IS","7D_NS","7D_IS","RS"),
+    labels = c("BL","D1","D1","D7","D7","RS"),
+    name = "Stage") +
+
+    scale_fill_manual(values = c(
+      "BL"    = "black",
+      "AI_NS" = "#94C47D",
+      "AI_IS" = "#E9C61D",
+      "7D_NS" = "#5D9542",
+      "7D_IS" = "#F2B342",
+      "RS"    = "#9ACEFC"
+    ),
+    breaks = c("BL","AI_NS","AI_IS","7D_NS","7D_IS","RS"),
+    labels = c("BL","D1","D1","D7","D7","RS"),
+    name = "Stage") +
+
+   
+  scale_x_continuous(
+  limits = c(0, 1440),
+  expand = expansion(mult = c(0, 0)),
+  breaks = c(0, 120, 240, 360, 480, 600, 720, 840, 960, 1080, 1200, 1320, 1440),
+  labels = c("07:00","09:00","11:00","13:00","15:00","17:00","19:00","21:00",
+             "23:00","01:00","03:00","05:00","07:00")
+  )+
+
+    ggbreak::scale_y_break(c(0.5, 3.5)) +
+    scale_y_continuous(limits = c(0, ymax),
+                       breaks = seq(0, 10, by = 2),
+                       expand = expansion(mult = c(0, 0.02))) +
+    labs(title = ttl,
+         x = "Time of day",
+         y = expression("Interstitial glucose (mmol•L"^-1*")")) +
+    theme_classic(base_size = 18) +
+    theme(
+      plot.title = element_text(size = 20, face = "bold", hjust = 0.5),
+      axis.title = element_text(size = 16, face = "bold"),
+      axis.text.x = element_text(size = 13, angle = 30, hjust = 1),
+      axis.text.y = element_text(size = 13),
+      axis.text.y.right = element_blank(),
+      axis.ticks.y.right = element_blank(),
+      axis.line.y.right = element_blank(),
+      legend.title = element_text(size = 14, face = "bold"),
+      legend.text = element_text(size = 13),
+      legend.position = "top",
+      legend.justification = "center",
+      plot.margin = margin(t = 8, r = 12, b = 8, l = 12)
+    )
+}
+
+make_plot("NS", "Interstitial glucose from CGM (NS)")
+export::graph2doc(file="Hanzhe_NS_interstitial.docx", width=7,height=5)
+
+make_plot("IS", "Interstitial glucose from CGM (SR)")
+export::graph2doc(file="Hanzhe_IS_interstitial.docx", width=7,height=5)
+```
+
+Figure
+```{r }
+library(officer)
+library(rvg)
+stage_map <- function(d) {
+  dnum <- as.integer(gsub("Day ", "", as.character(d)))
+  dplyr::case_when(
+    dnum %in% 2      ~ "BL",
+    dnum %in% 3:9   ~ "SI",
+    dnum %in% 10:13  ~ "RS",
+    TRUE ~ NA_character_
+  )
+}
+
+label_clock <- function(x){
+  real_min <- (x + 7*60) %% 1440
+  sprintf("%02d:%02d", real_min %/% 60, real_min %% 60)
+}
+
+ordered_days <- paste("Day", 2:13)
+ordered_day_labels <- c("Day -1", paste("Day", 1:11))
+
+stage_cols <- c(
+  "BL"     = "black",
+  "NS(SI)" = "#5D9542",
+  "IS(SI)" = "#F2B342",
+  "RS"     = "#9ACEFC"
+)
+stage_fills <- stage_cols
+
+plot_df <- mean_glucose_summary_5min %>%
+  filter(Day07 %in% ordered_days) %>%
+  mutate(
+    Stage07 = factor(stage_map(Day07), levels = c("BL","SI","RS")),
+    Group   = factor(Group, levels = c("NS","IS")),
+    Day07   = factor(Day07, levels = ordered_days, labels = ordered_day_labels),
+    StageKey = dplyr::case_when(
+      Stage07 == "SI" & Group == "NS" ~ "NS(SI)",
+      Stage07 == "SI" & Group == "IS" ~ "IS(SI)",
+      TRUE ~ as.character(Stage07)
+    ),
+    StageKey = factor(StageKey, levels = c("BL","NS(SI)","IS(SI)","RS"))
+  ) %>%
+  filter(!is.na(Stage07))
+
+# ---------- Baseline (tiny horizontal line at y=0 in each panel) ----------
+baseline_df <- data.frame(
+  Day07 = factor(ordered_days, levels = ordered_days, labels = ordered_day_labels),
+  x0 = 0, x1 = 1440, y = 0
+)
+
+# ---------- Plotting function ----------
+plot_one_group <- function(g) {
+
+  title_label <- ifelse(g == "NS", "NS", g)
+
+  ggplot(
+    plot_df %>% filter(Group == g),
+    aes(x = Time_minutes, y = Group_Mean_Glucose,
+        group = Day07, color = StageKey, fill = StageKey)
+  ) +
+    # grey baseline
+    geom_segment(
+      data = baseline_df,
+      aes(x = x0, xend = x1, y = y, yend = y, group = Day07),
+      inherit.aes = FALSE, linewidth = 0.6, colour = "grey35"
+    ) +
+    geom_vline(xintercept = c(0, 1440), linewidth = 0.35, colour = "grey70") +
+
+    # SE ribbon + line
+    geom_ribbon(aes(ymin = Group_Mean_Glucose - SE,
+                    ymax = Group_Mean_Glucose + SE),
+                alpha = 0.20, colour = NA) +
+    geom_line(size = 0.9, na.rm = TRUE) +
+
+    scale_y_continuous(limits = c(0, 10),
+                       expand = expansion(mult = c(0, 0.02))) +
+    scale_x_continuous(limits = c(0, 1440),
+                       breaks = c(0, 1440),
+                       labels = c("7am", "7am"),
+                       expand = expansion(mult = 0)) +
+    scale_color_manual(values = stage_cols) +
+    scale_fill_manual(values  = stage_fills) +
+
+    labs(
+      title = paste0(title_label, " — interstitial Glucose"),
+      x = "Clock Time (07:00 a.m. → next 07:00 a.m.)",
+        y = expression("Interstitial glucose (" * mmol %.% L^{-1} * ")"),
+      color = "Stage", fill = "Stage"
+    ) +
+
+    facet_wrap(~ Day07, ncol = 4, scales = "fixed") +
+
+    theme_classic(base_size = 16) +
+    theme(
+      plot.title  = element_text(face = "bold", hjust = 0.5, size = 18),
+      axis.text.x = element_text(size = 7),
+      axis.text.y = element_text(size = 8),
+      strip.text  = element_text(size = 9),
+      strip.background = element_blank(),
+      legend.position = "top",
+      panel.spacing.x = unit(8, "pt"),
+      panel.spacing.y = unit(10, "pt")
+    )
+}
+
+# ---------- Build plots ----------
+p_AS <- plot_one_group("NS")
+p_IS <- plot_one_group("IS")
+
+doc <- read_docx()
+
+# Figure 1
+doc <- doc %>%
+  body_add_par("Figure Sx. CGM interstitial glucose (NS)", style = "heading 2") %>%
+  body_add_gg(value = p_AS, width = 5, height = 4)
+
+doc <- body_add_break(doc)  # new page
+
+# Figure 2
+doc <- doc %>%
+  body_add_par("Figure Sx. CGM interstitial glucose (SR)", style = "heading 2") %>%
+  body_add_gg(value = p_IS, width = 5, height = 4)
+
+print(doc, target = "CGM.docx")
+
+```
+
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
